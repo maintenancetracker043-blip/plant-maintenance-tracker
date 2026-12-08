@@ -51,6 +51,7 @@ FIELDS = [
     "interval_days",
     "repair_type",
     "technician",
+    "supervisor",
     "std_mins",
     "actual_mins",
     "scheduled_due_date", "days_early", "early_repair_note",
@@ -67,6 +68,7 @@ LABELS = {
     "interval_days": "Interval (days)",
     "repair_type": "Repair Type",
     "technician": "Technician",
+    "supervisor": "Supervisor",
     "std_mins": "Standard Time (min)",
     "actual_mins": "Actual Time (min)",
 }
@@ -86,6 +88,7 @@ DISPLAY_COLUMNS = [
     "status",
     "repair_type",
     "technician",
+    "supervisor",
     "std_mins",
     "actual_mins",
     "extra_mins", "scheduled_due_date", "days_early", "early_repair_note",
@@ -142,6 +145,16 @@ def _to_int(value: Any) -> int | None:
 
 
 def _to_float(value: Any) -> float | None:
+    if isinstance(value, str) and ":" in value.strip():
+        parts = value.strip().split(":")
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if len(nums) == 3:
+            return nums[0] * 60.0 + nums[1] + nums[2] / 60.0
+        if len(nums) == 2:
+            return nums[0] + nums[1] / 60.0
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -170,6 +183,8 @@ def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
         if not text:
             errors.append(f"{LABELS[field]} is required.")
         clean[field] = text
+
+    clean["supervisor"] = _cell_text(raw.get("supervisor"))
 
     category = raw.get("category")
     if category not in CATEGORIES:
@@ -330,11 +345,16 @@ def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame
     df = raw.copy()
     today_ts = pd.Timestamp(today or today_local()).normalize()
 
+    if "supervisor" not in df.columns:
+        df["supervisor"] = ""
+    df["supervisor"] = df["supervisor"].fillna("").astype(str).str.strip()
+
     df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(0).astype(int)
     interval = pd.to_numeric(df["interval_days"], errors="coerce")
     df["interval_days"] = interval.round().astype("Int64")
     for col in ("std_mins", "actual_mins"):
-        df[col] = pd.to_numeric(df[col], errors="coerce").fillna(0.0).astype(float)
+        parsed = df[col].map(_to_float)
+        df[col] = pd.to_numeric(parsed, errors="coerce").fillna(0.0).astype(float)
 
     df["last_repair_date"] = pd.to_datetime(
         df["last_repair_date"], format="%Y-%m-%d", errors="coerce"
@@ -369,6 +389,7 @@ def apply_filters(
     status: str = "All",
     date_from: date | None = None,
     date_to: date | None = None,
+    supervisor: str = "All",
 ) -> pd.DataFrame:
     """Filters for the Main Dashboard. Dates apply to last_repair_date (inclusive)."""
     out = df
@@ -380,14 +401,17 @@ def apply_filters(
         out = out[out["category"] == category]
     if status != "All":
         out = out[out["status"] == status]
+    if supervisor != "All" and "supervisor" in out.columns:
+        out = out[out["supervisor"] == supervisor]
     if date_from is not None and date_to is not None:
         d = out["last_repair_date"]
         out = out[(d >= pd.Timestamp(date_from)) & (d <= pd.Timestamp(date_to))]
     keyword = (keyword or "").strip()
     if keyword:
         mask = pd.Series(False, index=out.index)
-        for col in ("size_spec", "technician", "repair_type", "unit", "sub_unit"):
-            mask |= out[col].astype(str).str.contains(keyword, case=False, regex=False, na=False)
+        for col in ("size_spec", "technician", "supervisor", "repair_type", "unit", "sub_unit"):
+            if col in out.columns:
+                mask |= out[col].astype(str).str.contains(keyword, case=False, regex=False, na=False)
         out = out[mask]
     return out
 
@@ -660,6 +684,7 @@ IMPORT_ALIASES = {
     "interval_days": ["interval_days", "interval", "pm_interval", "frequency_days"],
     "repair_type": ["repair_type", "maintenance_type", "work_type", "type"],
     "technician": ["technician", "tech", "mechanic", "done_by"],
+    "supervisor": ["supervisor", "sup", "line_supervisor", "shift_supervisor", "overseen_by"],
     "std_mins": ["std_mins", "standard_time_min", "standard_time", "std_time", "standard_minutes"],
     "actual_mins": ["actual_mins", "actual_time_min", "actual_time", "actual_minutes"],
 }
@@ -728,6 +753,7 @@ def _cell_date(value: Any) -> date | None:
 def coerce_import_row(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalise one uploaded row into the shape validate_record expects."""
     out: dict[str, Any] = {f: _cell_text(raw.get(f)) for f in TEXT_REQUIRED}
+    out["supervisor"] = _cell_text(raw.get("supervisor"))
     out["category"] = _canon(raw.get("category"), CATEGORIES)
     out["repair_type"] = _canon(raw.get("repair_type"), REPAIR_TYPES)
     for field in ("quantity", "interval_days", "std_mins", "actual_mins"):
@@ -844,7 +870,7 @@ def build_template_bytes() -> bytes:
     ws.title = "Records"
     ws.append(FIELDS)
     ws.append(
-        ["Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, today_local(), 90, "PM", "A. Perera", 45, 50]
+        ["Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, today_local(), 90, "PM", "A. Perera", "Sup. Silva", 45, 50]
     )
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
@@ -872,6 +898,7 @@ def build_template_bytes() -> bytes:
     for line in [
         ["Column", "Rules"],
         ["unit, sub_unit, size_spec, technician", "Required text."],
+        ["supervisor", "Optional supervisor name."],
         ["category", "One of: " + ", ".join(CATEGORIES)],
         ["repair_type", "One of: " + ", ".join(REPAIR_TYPES)],
         ["quantity", "Whole number, 0 or more."],
@@ -941,6 +968,7 @@ def add_form_defaults() -> dict[str, Any]:
         "add_interval_days": 90,
         "add_repair_type": REPAIR_TYPES[0],
         "add_technician": "",
+        "add_supervisor": "",
         "add_std_mins": 0.0,
         "add_actual_mins": 0.0,
         "add_scheduled_due_date": "", "add_days_early": "", "add_early_repair_note": "",
@@ -1023,6 +1051,7 @@ def seed_sample_data() -> int:
                 "interval_days": interval,
                 "repair_type": rtype,
                 "technician": tech,
+                "supervisor": "",
                 "std_mins": std,
                 "actual_mins": act,
             }
@@ -1068,7 +1097,7 @@ def render_search_tab(df: pd.DataFrame) -> None:
     keyword = r2[0].text_input(
         "Keyword search",
         key="f_kw",
-        placeholder="size/spec, technician, repair type, unit, sub-unit…",
+        placeholder="size/spec, technician, supervisor, repair type, unit…",
     )
     use_dates = r2[1].checkbox(
         "Filter by Last Repair Date",
@@ -1196,7 +1225,7 @@ def render_pm_tab(df: pd.DataFrame) -> None:
         view["next_repair_date"] = view["next_repair_date"].dt.strftime("%Y-%m-%d").fillna("")
         cols = [
             "id", "unit", "sub_unit", "category", "size_spec", "quantity", "repair_type",
-            "technician", "last_repair_date", "next_repair_date", "days_until", "status", "std_mins", "actual_mins", "extra_mins",
+            "technician", "supervisor", "last_repair_date", "next_repair_date", "days_until", "status", "std_mins", "actual_mins", "extra_mins",
         ]
         view = view[cols].reset_index(drop=True)
         st.caption("days_until: negative = days overdue")
@@ -1331,7 +1360,7 @@ def render_upload_import(up: pd.DataFrame, sig: str) -> None:
                         {
                             "Row #": e["row"],
                             "Reason": e["reason"],
-                            **{LABELS[f]: e["record"][f] for f in ("unit", "sub_unit", "category", "size_spec", "last_repair_date", "repair_type", "technician")},
+                            **{LABELS[f]: e["record"][f] for f in ("unit", "sub_unit", "category", "size_spec", "last_repair_date", "repair_type", "technician", "supervisor")},
                         }
                         for e in dupes
                     ]
@@ -1427,22 +1456,23 @@ def render_add_tab() -> None:
         c1, c2, c3 = st.columns(3)
         c1.text_input("Size / Spec *", key="add_size_spec", placeholder="e.g. 6205-2RS")
         c2.text_input("Technician *", key="add_technician")
-        c3.selectbox("Repair Type *", REPAIR_TYPES, key="add_repair_type")
+        c3.text_input("Supervisor", key="add_supervisor", placeholder="e.g. Charuka")
 
         c1, c2, c3 = st.columns(3)
-        c1.number_input("Quantity", min_value=0, step=1, key="add_quantity")
-        c2.date_input(
+        c1.selectbox("Repair Type *", REPAIR_TYPES, key="add_repair_type")
+        c2.number_input("Quantity", min_value=0, step=1, key="add_quantity")
+        c3.date_input(
             "Last Repair Date", min_value=MIN_DATE, max_value=MAX_DATE, key="add_last_repair_date"
         )
-        c3.number_input(
+
+        c1, c2, c3 = st.columns(3)
+        c1.number_input(
             "Interval (days)", min_value=1, max_value=MAX_INTERVAL_DAYS, step=1, key="add_interval_days"
         )
-
-        c1, c2, _ = st.columns(3)
-        c1.number_input(
+        c2.number_input(
             "Standard Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_std_mins"
         )
-        c2.number_input(
+        c3.number_input(
             "Actual Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_actual_mins"
         )
 
@@ -1757,8 +1787,8 @@ def graph_builder(df,key):
     instruction=st.text_input('Describe the graph',key=key+'instruction')
     text=instruction.lower()
     scope=df.copy()
-    for field in ['unit','sub_unit','category','repair_type','technician']:
-        options=sorted_unique(scope[field]); matches=[v for v in options if v and v.lower() in text]
+    for field in ['unit','sub_unit','category','repair_type','technician','supervisor']:
+        options=sorted_unique(scope[field]) if field in scope.columns else []; matches=[v for v in options if v and v.lower() in text]
         chosen=st.multiselect(LABELS[field],options,default=matches,key=key+field+instruction)
         if chosen: scope=scope[scope[field].isin(chosen)]
     dates=scope.last_repair_date.dropna(); end=today_local(); start=dates.min().date() if len(dates) else end-timedelta(days=30)
@@ -1768,7 +1798,7 @@ def graph_builder(df,key):
     default='improvement %' if 'improvement' in text else 'extra_mins' if 'extra' in text else 'repair count' if 'count' in text and 'time' not in text else 'actual_mins'
     selected=st.multiselect('Metrics',metrics,default=[default]+(['repair count'] if 'count' in text and default=='actual_mins' else []),key=key+'metrics'+instruction)
     chart=st.selectbox('Chart type',['Line / Curve','Bar','Area'],index=1 if 'bar' in text else 2 if 'area' in text else 0,key=key+'chart'+instruction)
-    group=st.selectbox('Compare by',['All','unit','sub_unit','category','technician','repair_type'],index=4 if 'technician' in text else 0,key=key+'group'+instruction)
+    group=st.selectbox('Compare by',['All','unit','sub_unit','category','technician','supervisor','repair_type'],index=4 if 'technician' in text else 5 if 'supervisor' in text else 0,key=key+'group'+instruction)
     freq=st.selectbox('Time bucket',['Daily','Weekly','Monthly'],index=1,key=key+'freq')
     current=in_window(scope,start,end); days=(end-start).days+1; previous=in_window(scope,start-timedelta(days=days),start-timedelta(days=1))
     if current.empty: st.info('No matching records in selected period.'); return
@@ -1875,3 +1905,5 @@ def main():
         with c: render_import_tab()
 
 if __name__=='__main__': main()
+```[cite: 9]
+
