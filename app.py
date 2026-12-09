@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import io
 import math
 import re
@@ -1096,6 +1097,165 @@ def sorted_unique(series: pd.Series) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
+# Login Portal Styling & Image Helper
+# ---------------------------------------------------------------------------
+def _find_logo_data_uri() -> str:
+    """Locate the Lalan logo image file in the repo and convert it to a data URI."""
+    candidates = [
+        Path("R.jpg"),
+        Path("assets/R.jpg"),
+        Path("lalan_logo.png"),
+        Path("assets/lalan_logo.png"),
+        Path("lalan_logo.jpg"),
+        Path("assets/lalan_logo.jpg"),
+    ]
+    secret_path = st.secrets.get("LOGIN_LOGO_PATH", "")
+    if secret_path:
+        candidates.insert(0, Path(str(secret_path)))
+
+    for p in candidates:
+        if p.exists() and p.is_file():
+            ext = p.suffix.lower().lstrip(".")
+            mime = (
+                "image/png"
+                if ext == "png"
+                else "image/webp"
+                if ext == "webp"
+                else "image/jpeg"
+            )
+            encoded = base64.b64encode(p.read_bytes()).decode("utf-8")
+            return f"data:{mime};base64,{encoded}"
+    return ""
+
+
+def render_login_portal(users: Any, fallback_pw: str) -> None:
+    logo_uri = _find_logo_data_uri()
+
+    st.markdown(
+        """
+        <style>
+        .stApp {
+            background:
+                radial-gradient(circle at 15% 18%, rgba(34, 197, 94, 0.16), transparent 42%),
+                radial-gradient(circle at 85% 22%, rgba(2, 132, 199, 0.22), transparent 45%),
+                linear-gradient(145deg, #07111f 0%, #0d1f33 52%, #081320 100%);
+            min-height: 100vh;
+        }
+        .login-brand-card {
+            text-align: center;
+            margin-top: 1.5rem;
+            margin-bottom: 1.1rem;
+            padding: 1.5rem 1.6rem 1.25rem 1.6rem;
+            border-radius: 18px;
+            background: rgba(12, 26, 44, 0.84);
+            border: 1px solid rgba(125, 211, 252, 0.22);
+            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
+            backdrop-filter: blur(10px);
+        }
+        .login-logo-frame {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            background: #f2f8e8;
+            padding: 10px 16px;
+            border-radius: 14px;
+            border: 2px solid rgba(34, 197, 94, 0.45);
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.3);
+            margin-bottom: 0.9rem;
+        }
+        .login-logo-img {
+            height: 68px;
+            width: auto;
+            max-width: 250px;
+            object-fit: cover;
+            object-position: left center;
+            border-radius: 6px;
+            display: block;
+        }
+        .login-company {
+            font-size: 0.85rem;
+            font-weight: 700;
+            letter-spacing: 0.14em;
+            text-transform: uppercase;
+            color: #4ade80;
+            margin-bottom: 0.35rem;
+        }
+        .login-title {
+            font-size: 1.95rem;
+            font-weight: 800;
+            color: #f8fafc;
+            line-height: 1.2;
+            margin: 0;
+        }
+        .login-subtitle {
+            font-size: 0.92rem;
+            color: #bae6fd;
+            margin-top: 0.4rem;
+        }
+        div[data-testid="stForm"] {
+            background: rgba(12, 26, 44, 0.88);
+            border: 1px solid rgba(125, 211, 252, 0.2);
+            border-radius: 18px;
+            padding: 1.4rem 1.6rem;
+            box-shadow: 0 20px 45px rgba(0, 0, 0, 0.48);
+            backdrop-filter: blur(10px);
+        }
+        div[data-testid="stForm"] label,
+        div[data-testid="stForm"] p,
+        div[data-testid="stForm"] h4 {
+            color: #e2e8f0 !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    logo_html = (
+        f'<div class="login-logo-frame"><img class="login-logo-img" src="{logo_uri}" alt="Lalan Rubbers Logo"/></div>'
+        if logo_uri
+        else '<div class="login-company" style="color:#38bdf8;">LALAN RUBBERS (PRIVATE) LIMITED</div>'
+    )
+
+    _, center, _ = st.columns([1, 1.35, 1])
+    with center:
+        st.markdown(
+            f"""
+            <div class="login-brand-card">
+                {logo_html}
+                <div class="login-company">Lalan Rubbers - Katunayake</div>
+                <h1 class="login-title">Plant Maintenance Tracker</h1>
+                <div class="login-subtitle">Maintenance &amp; Reliability Portal · V3 Cloud</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        with st.form("login"):
+            st.markdown("#### Portal Sign In")
+            username = st.text_input("User ID (optional if using legacy password)").strip().lower()
+            entered = st.text_input("Password", type="password")
+            login = st.form_submit_button("Sign in", use_container_width=True)
+
+        if login:
+            if users and username in users:
+                expected_pw = str(users[username].get("password", ""))
+                if expected_pw and hmac.compare_digest(entered, expected_pw):
+                    st.session_state.authenticated = True
+                    st.session_state.current_user = username
+                    st.session_state.user_role = str(users[username].get("role", "user")).lower()
+                    st.rerun()
+                else:
+                    st.error("Incorrect password")
+            elif fallback_pw and hmac.compare_digest(entered, fallback_pw) and username in ("", "admin"):
+                st.session_state.authenticated = True
+                st.session_state.current_user = "admin"
+                st.session_state.user_role = "admin"
+                st.rerun()
+            else:
+                st.error("Invalid User ID or Password")
+
+
+# ---------------------------------------------------------------------------
 # Tab 1: Main Dashboard & Search
 # ---------------------------------------------------------------------------
 def render_search_tab(df: pd.DataFrame) -> None:
@@ -1912,27 +2072,7 @@ def main():
     fallback_pw = st.secrets.get('APP_PASSWORD', '')
 
     if (users or fallback_pw) and not st.session_state.get('authenticated'):
-        with st.form('login'):
-            username = st.text_input('User ID (optional if using legacy password)').strip().lower()
-            entered = st.text_input('Password', type='password')
-            login = st.form_submit_button('Sign in')
-        if login:
-            if users and username in users:
-                expected_pw = str(users[username].get('password', ''))
-                if expected_pw and hmac.compare_digest(entered, expected_pw):
-                    st.session_state.authenticated = True
-                    st.session_state.current_user = username
-                    st.session_state.user_role = str(users[username].get('role', 'user')).lower()
-                    st.rerun()
-                else:
-                    st.error('Incorrect password')
-            elif fallback_pw and hmac.compare_digest(entered, fallback_pw) and username in ('', 'admin'):
-                st.session_state.authenticated = True
-                st.session_state.current_user = 'admin'
-                st.session_state.user_role = 'admin'
-                st.rerun()
-            else:
-                st.error('Invalid User ID or Password')
+        render_login_portal(users, fallback_pw)
         return
 
     st.title('🛠️ Plant Maintenance Tracker | V3 Cloud')
