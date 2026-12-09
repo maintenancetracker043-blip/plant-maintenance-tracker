@@ -9,7 +9,7 @@ import plotly.express as px
 import uuid, hmac, threading
 from zoneinfo import ZoneInfo
 from contextlib import contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -52,6 +52,8 @@ FIELDS = [
     "repair_type",
     "technician",
     "supervisor",
+    "start_time",
+    "end_time",
     "std_mins",
     "actual_mins",
     "scheduled_due_date", "days_early", "early_repair_note",
@@ -69,6 +71,8 @@ LABELS = {
     "repair_type": "Repair Type",
     "technician": "Technician",
     "supervisor": "Supervisor",
+    "start_time": "Start Time",
+    "end_time": "End Time",
     "std_mins": "Standard Time (min)",
     "actual_mins": "Actual Time (min)",
 }
@@ -89,6 +93,8 @@ DISPLAY_COLUMNS = [
     "repair_type",
     "technician",
     "supervisor",
+    "start_time",
+    "end_time",
     "std_mins",
     "actual_mins",
     "extra_mins", "scheduled_due_date", "days_early", "early_repair_note",
@@ -173,6 +179,37 @@ def _to_date(value: Any) -> date | None:
         return None
 
 
+def _format_time_str(value: Any) -> str:
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        return value.strftime("%H:%M")
+    if isinstance(value, time):
+        return value.strftime("%H:%M")
+    s = str(value).strip()
+    for fmt in ("%H:%M:%S", "%H:%M", "%I:%M %p", "%I:%M:%S %p"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%H:%M")
+        except ValueError:
+            continue
+    return s
+
+
+def calc_duration_mins(start_val: Any, end_val: Any) -> float | None:
+    st_txt = _format_time_str(start_val)
+    en_txt = _format_time_str(end_val)
+    if not st_txt or not en_txt:
+        return None
+    try:
+        t1 = datetime.strptime(st_txt, "%H:%M")
+        t2 = datetime.strptime(en_txt, "%H:%M")
+    except ValueError:
+        return None
+    if t2 < t1:
+        t2 += timedelta(days=1)
+    return round((t2 - t1).total_seconds() / 60.0, 1)
+
+
 def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalise a record dict. Raises ValidationError."""
     errors: list[str] = []
@@ -185,6 +222,8 @@ def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
         clean[field] = text
 
     clean["supervisor"] = _cell_text(raw.get("supervisor"))
+    clean["start_time"] = _format_time_str(raw.get("start_time"))
+    clean["end_time"] = _format_time_str(raw.get("end_time"))
 
     category = raw.get("category")
     if category not in CATEGORIES:
@@ -345,9 +384,10 @@ def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame
     df = raw.copy()
     today_ts = pd.Timestamp(today or today_local()).normalize()
 
-    if "supervisor" not in df.columns:
-        df["supervisor"] = ""
-    df["supervisor"] = df["supervisor"].fillna("").astype(str).str.strip()
+    for col in ("supervisor", "start_time", "end_time"):
+        if col not in df.columns:
+            df[col] = ""
+        df[col] = df[col].fillna("").astype(str).str.strip()
 
     df["quantity"] = pd.to_numeric(df["quantity"], errors="coerce").fillna(0).astype(int)
     interval = pd.to_numeric(df["interval_days"], errors="coerce")
@@ -685,6 +725,8 @@ IMPORT_ALIASES = {
     "repair_type": ["repair_type", "maintenance_type", "work_type", "type"],
     "technician": ["technician", "tech", "mechanic", "done_by"],
     "supervisor": ["supervisor", "sup", "line_supervisor", "shift_supervisor", "overseen_by"],
+    "start_time": ["start_time", "repair_start_time", "start", "from_time"],
+    "end_time": ["end_time", "repair_end_time", "end", "to_time"],
     "std_mins": ["std_mins", "standard_time_min", "standard_time", "std_time", "standard_minutes"],
     "actual_mins": ["actual_mins", "actual_time_min", "actual_time", "actual_minutes"],
 }
@@ -754,6 +796,8 @@ def coerce_import_row(raw: dict[str, Any]) -> dict[str, Any]:
     """Normalise one uploaded row into the shape validate_record expects."""
     out: dict[str, Any] = {f: _cell_text(raw.get(f)) for f in TEXT_REQUIRED}
     out["supervisor"] = _cell_text(raw.get("supervisor"))
+    out["start_time"] = _format_time_str(raw.get("start_time"))
+    out["end_time"] = _format_time_str(raw.get("end_time"))
     out["category"] = _canon(raw.get("category"), CATEGORIES)
     out["repair_type"] = _canon(raw.get("repair_type"), REPAIR_TYPES)
     for field in ("quantity", "interval_days", "std_mins", "actual_mins"):
@@ -870,7 +914,7 @@ def build_template_bytes() -> bytes:
     ws.title = "Records"
     ws.append(FIELDS)
     ws.append(
-        ["Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, today_local(), 90, "PM", "A. Perera", "Sup. Silva", 45, 50]
+        ["Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, today_local(), 90, "PM", "A. Perera", "Sup. Silva", "08:00", "08:50", 45, 50]
     )
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
@@ -899,6 +943,7 @@ def build_template_bytes() -> bytes:
         ["Column", "Rules"],
         ["unit, sub_unit, size_spec, technician", "Required text."],
         ["supervisor", "Optional supervisor name."],
+        ["start_time, end_time", "Optional HH:MM time (e.g. 08:00, 09:30)."],
         ["category", "One of: " + ", ".join(CATEGORIES)],
         ["repair_type", "One of: " + ", ".join(REPAIR_TYPES)],
         ["quantity", "Whole number, 0 or more."],
@@ -969,8 +1014,10 @@ def add_form_defaults() -> dict[str, Any]:
         "add_repair_type": REPAIR_TYPES[0],
         "add_technician": "",
         "add_supervisor": "",
+        "add_start_time": time(8, 0),
+        "add_end_time": time(8, 30),
         "add_std_mins": 0.0,
-        "add_actual_mins": 0.0,
+        "add_actual_mins": 30.0,
         "add_scheduled_due_date": "", "add_days_early": "", "add_early_repair_note": "",
     }
 
@@ -983,6 +1030,15 @@ def init_add_form() -> None:
 def reset_add_form() -> None:
     for key, value in add_form_defaults().items():
         st.session_state[key] = value
+
+
+def sync_actual_from_times() -> None:
+    dur = calc_duration_mins(
+        st.session_state.get("add_start_time"),
+        st.session_state.get("add_end_time"),
+    )
+    if dur is not None:
+        st.session_state["add_actual_mins"] = float(dur)
 
 
 def on_save_new() -> None:
@@ -1052,6 +1108,8 @@ def seed_sample_data() -> int:
                 "repair_type": rtype,
                 "technician": tech,
                 "supervisor": "",
+                "start_time": "",
+                "end_time": "",
                 "std_mins": std,
                 "actual_mins": act,
             }
@@ -1225,7 +1283,7 @@ def render_pm_tab(df: pd.DataFrame) -> None:
         view["next_repair_date"] = view["next_repair_date"].dt.strftime("%Y-%m-%d").fillna("")
         cols = [
             "id", "unit", "sub_unit", "category", "size_spec", "quantity", "repair_type",
-            "technician", "supervisor", "last_repair_date", "next_repair_date", "days_until", "status", "std_mins", "actual_mins", "extra_mins",
+            "technician", "supervisor", "start_time", "end_time", "last_repair_date", "next_repair_date", "days_until", "status", "std_mins", "actual_mins", "extra_mins",
         ]
         view = view[cols].reset_index(drop=True)
         st.caption("days_until: negative = days overdue")
@@ -1466,13 +1524,17 @@ def render_add_tab() -> None:
         )
 
         c1, c2, c3 = st.columns(3)
-        c1.number_input(
+        c1.time_input("Repair Start Time", key="add_start_time", on_change=sync_actual_from_times)
+        c2.time_input("Repair End Time", key="add_end_time", on_change=sync_actual_from_times)
+        c3.number_input(
             "Interval (days)", min_value=1, max_value=MAX_INTERVAL_DAYS, step=1, key="add_interval_days"
         )
-        c2.number_input(
+
+        c1, c2, _ = st.columns(3)
+        c1.number_input(
             "Standard Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_std_mins"
         )
-        c3.number_input(
+        c2.number_input(
             "Actual Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_actual_mins"
         )
 
@@ -1874,20 +1936,44 @@ def full_pm(df):
 
 def main():
     st.set_page_config(page_title='Plant Maintenance Tracker V3',page_icon='🛠️',layout='wide')
-    password=st.secrets.get('APP_PASSWORD','')
-    if password and not st.session_state.get('authenticated'):
+    users = st.secrets.get('users', {})
+    fallback_pw = st.secrets.get('APP_PASSWORD', '')
+
+    if (users or fallback_pw) and not st.session_state.get('authenticated'):
         with st.form('login'):
-            entered=st.text_input('Application password',type='password'); login=st.form_submit_button('Sign in')
+            username = st.text_input('User ID (optional if using legacy password)').strip().lower()
+            entered = st.text_input('Password', type='password')
+            login = st.form_submit_button('Sign in')
         if login:
-            if hmac.compare_digest(entered,password): st.session_state.authenticated=True; st.rerun()
-            else: st.error('Incorrect password')
+            if users and username in users:
+                expected_pw = str(users[username].get('password', ''))
+                if expected_pw and hmac.compare_digest(entered, expected_pw):
+                    st.session_state.authenticated = True
+                    st.session_state.current_user = username
+                    st.session_state.user_role = str(users[username].get('role', 'user')).lower()
+                    st.rerun()
+                else:
+                    st.error('Incorrect password')
+            elif fallback_pw and hmac.compare_digest(entered, fallback_pw) and username in ('', 'admin'):
+                st.session_state.authenticated = True
+                st.session_state.current_user = 'admin'
+                st.session_state.user_role = 'admin'
+                st.rerun()
+            else:
+                st.error('Invalid User ID or Password')
         return
+
     st.title('🛠️ Plant Maintenance Tracker | V3 Cloud')
+    current_user = st.session_state.get('current_user', 'admin')
+    user_role = st.session_state.get('user_role', 'admin')
+
     with st.sidebar:
         st.header('Google Sheets database')
+        if users or fallback_pw:
+            st.caption(f'Signed in: {current_user} ({user_role})')
         if st.button('Refresh Data'): raw_data.clear(); st.rerun()
         st.caption('Cache: 30 seconds on rerun · Sri Lanka time')
-        if password and st.button('Sign out'): st.session_state.clear(); st.rerun()
+        if (users or fallback_pw) and st.button('Sign out'): st.session_state.clear(); st.rerun()
     try: df=load_data()
     except Exception as e: st.error(f'Google Sheets connection/read failed: {type(e).__name__}. Check secrets, worksheet and sharing.'); return
     init_add_form(); render_flash()
@@ -1899,11 +1985,13 @@ def main():
     with tabs[3]: graph_builder(df,'allgraph')
     with tabs[4]: early_repairs(df,'allearly')
     with tabs[5]:
-        a,b,c=st.tabs(['Add record','Edit / Delete','Excel / CSV import'])
-        with a: render_add_tab()
-        with b: render_edit_tab(df)
-        with c: render_import_tab()
+        if user_role == 'admin':
+            a,b,c=st.tabs(['Add record','Edit / Delete','Excel / CSV import'])
+            with a: render_add_tab()
+            with b: render_edit_tab(df)
+            with c: render_import_tab()
+        else:
+            st.info('You can add new records here. Edit / Delete and Excel Import are for Admin users.')
+            render_add_tab()
 
 if __name__=='__main__': main()
-
-
