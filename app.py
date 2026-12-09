@@ -245,11 +245,22 @@ def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
         errors.append(f"Interval must be a whole number between 1 and {MAX_INTERVAL_DAYS}.")
     clean["interval_days"] = interval
 
-    for field in ("std_mins", "actual_mins"):
-        number = _to_float(raw.get(field))
-        if number is None or number < 0:
-            errors.append(f"{LABELS[field]} must be a number ≥ 0.")
-        clean[field] = number
+    std_num = _to_float(raw.get("std_mins"))
+    if std_num is None or std_num < 0:
+        errors.append(f"{LABELS['std_mins']} must be a number ≥ 0.")
+    clean["std_mins"] = std_num
+
+    raw_actual = raw.get("actual_mins")
+    auto_dur = calc_duration_mins(clean["start_time"], clean["end_time"])
+    if _is_blank(raw_actual) and auto_dur is not None:
+        actual_num = auto_dur
+    else:
+        actual_num = _to_float(raw_actual)
+        if actual_num is None or actual_num < 0:
+            errors.append(f"{LABELS['actual_mins']} must be a number ≥ 0.")
+        elif (actual_num is None or actual_num == 0.0) and auto_dur is not None:
+            actual_num = auto_dur
+    clean["actual_mins"] = actual_num
 
     last_date = _to_date(raw.get("last_repair_date"))
     if last_date is None:
@@ -280,7 +291,6 @@ def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 3. Database layer
 # ---------------------------------------------------------------------------
-# Google Sheets storage. Append-only Form rows; soft deletion avoids row shifts.
 @st.cache_resource
 def connection():
     creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
@@ -393,8 +403,17 @@ def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame
     interval = pd.to_numeric(df["interval_days"], errors="coerce")
     df["interval_days"] = interval.round().astype("Int64")
     for col in ("std_mins", "actual_mins"):
+        if col not in df.columns:
+            df[col] = 0.0
         parsed = df[col].map(_to_float)
         df[col] = pd.to_numeric(parsed, errors="coerce").fillna(0.0).astype(float)
+
+    # Auto-calculate actual_mins from start_time & end_time when actual_mins is 0/missing
+    for idx_row, r in df.iterrows():
+        if float(r["actual_mins"]) <= 0.0:
+            dur = calc_duration_mins(r["start_time"], r["end_time"])
+            if dur is not None and dur > 0:
+                df.at[idx_row, "actual_mins"] = float(dur)
 
     df["last_repair_date"] = pd.to_datetime(
         df["last_repair_date"], format="%Y-%m-%d", errors="coerce"
@@ -803,6 +822,10 @@ def coerce_import_row(raw: dict[str, Any]) -> dict[str, Any]:
     for field in ("quantity", "interval_days", "std_mins", "actual_mins"):
         value = raw.get(field)
         out[field] = None if _is_blank(value) else value
+    if out["actual_mins"] is None:
+        dur = calc_duration_mins(out["start_time"], out["end_time"])
+        if dur is not None:
+            out["actual_mins"] = dur
     out["last_repair_date"] = _cell_date(raw.get("last_repair_date"))
     for f in ("scheduled_due_date","days_early","early_repair_note"): out[f]=raw.get(f)
     return out
@@ -825,9 +848,7 @@ def existing_keys():
 
 
 def prepare_import(mapped: pd.DataFrame) -> tuple[list[dict], list[dict], list[dict]]:
-    """Validate mapped rows. Returns (valid, duplicates, errors).
-    valid/duplicates: {"row": excel_row, "record": clean_dict, "reason": str}
-    errors:           {"row": excel_row, "issues": str}"""
+    """Validate mapped rows. Returns (valid, duplicates, errors)."""
     db_keys = existing_keys()
     file_keys: set[tuple] = set()
     valid: list[dict] = []
@@ -1043,6 +1064,7 @@ def sync_actual_from_times() -> None:
 
 def on_save_new() -> None:
     """Callback for the Add Record button (runs before the next rerun)."""
+    sync_actual_from_times()
     payload = {f: st.session_state.get(f"add_{f}") for f in FIELDS}
     try:
         new_id = insert_record(payload)
@@ -1069,54 +1091,6 @@ def preview_calc(
     return next_date, compute_status(next_date), extra
 
 
-# (unit, sub_unit, category, size_spec, qty, days_ago, interval, repair_type, technician, std, actual)
-SAMPLE_RECORDS = [
-    ("Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, 100, 90, "PM", "R. Perera", 45, 60),
-    ("Mixing Unit", "Gearbox", "Motor", "5HP 1440RPM", 1, 80, 85, "Greasing", "S. Silva", 30, 25),
-    ("Extruder Line 1", "Feed Drive", "Belt", "B-54", 2, 10, 180, "Replacement", "K. Jayasinghe", 90, 110),
-    ("Extruder Line 1", "Screw Drive", "Sprocket", "16T", 2, 200, 180, "Breakdown", "N. Fernando", 60, 105),
-    ("Extruder Line 1", "Cooling Fan", "Pulley", "SPA-120", 1, 30, 60, "Alignment", "S. Silva", 40, 35),
-    ("Mill Room", "Roller Drive", "Chain", "08B", 3, 55, 60, "PM", "R. Perera", 50, 85),
-    ("Mixing Unit", "Main Conveyor", "Bearing", "6306-2RS", 2, 3, 120, "Breakdown", "K. Jayasinghe", 60, 95),
-    ("Mixing Unit", "Main Conveyor", "Belt", "B-60", 2, 6, 90, "Breakdown", "N. Fernando", 45, 70),
-    ("Extruder Line 1", "Screw Drive", "Bearing", "6208-2RS", 2, 12, 90, "Breakdown", "R. Perera", 70, 110),
-    ("Extruder Line 1", "Screw Drive", "Motor", "10HP 1440RPM", 1, 9, 120, "Breakdown", "K. Jayasinghe", 120, 150),
-    ("Mill Room", "Roller Drive", "Bearing", "22210", 2, 20, 90, "Breakdown", "S. Silva", 80, 75),
-    ("Mill Room", "Roller Drive", "Chain", "10B", 1, 40, 75, "Breakdown", "N. Fernando", 50, 90),
-    ("Mixing Unit", "Gearbox", "Bearing", "6205-2RS", 2, 25, 90, "PM", "S. Silva", 40, 38),
-    ("Extruder Line 1", "Feed Drive", "Motor", "3HP 1440RPM", 1, 45, 60, "PM", "R. Perera", 35, 30),
-    ("Mill Room", "Roller Drive", "Sprocket", "20T", 2, 62, 120, "Breakdown", "S. Silva", 60, 55),
-    ("Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, 35, 60, "Breakdown", "N. Fernando", 45, 80),
-    ("Extruder Line 1", "Cooling Fan", "Belt", "B-48", 2, 28, 45, "PM", "K. Jayasinghe", 30, 28),
-    ("Mixing Unit", "Gearbox", "Motor", "5HP 1440RPM", 1, 14, 90, "Alignment", "K. Jayasinghe", 40, 50),
-]
-
-
-def seed_sample_data() -> int:
-    """Insert demo records with dates relative to today."""
-    today = today_local()
-    for (unit, sub, cat, size, qty, days_ago, interval, rtype, tech, std, act) in SAMPLE_RECORDS:
-        insert_record(
-            {
-                "unit": unit,
-                "sub_unit": sub,
-                "category": cat,
-                "size_spec": size,
-                "quantity": qty,
-                "last_repair_date": today - timedelta(days=days_ago),
-                "interval_days": interval,
-                "repair_type": rtype,
-                "technician": tech,
-                "supervisor": "",
-                "start_time": "",
-                "end_time": "",
-                "std_mins": std,
-                "actual_mins": act,
-            }
-        )
-    return len(SAMPLE_RECORDS)
-
-
 def sorted_unique(series: pd.Series) -> list[str]:
     return sorted(series.dropna().astype(str).unique().tolist(), key=str.lower)
 
@@ -1126,7 +1100,7 @@ def sorted_unique(series: pd.Series) -> list[str]:
 # ---------------------------------------------------------------------------
 def render_search_tab(df: pd.DataFrame) -> None:
     if df.empty:
-        st.info("No records yet. Use the **Add Record** tab (or the sidebar sample data) to get started.")
+        st.info("No records yet. Use the **Add Record** tab to get started.")
         return
 
     units = ["All"] + sorted_unique(df["unit"])
@@ -1352,7 +1326,7 @@ def render_upload_lookup(up: pd.DataFrame, sig: str) -> None:
         st.warning("No rows match.")
         return
     view = result.copy()
-    view.insert(0, "Row #", view.index + 2)  # row number as it appears in the file
+    view.insert(0, "Row #", view.index + 2)
     show_df(view.reset_index(drop=True))
     st.download_button(
         "⬇️ Download these rows (CSV)",
@@ -1503,8 +1477,6 @@ def render_add_tab() -> None:
     st.subheader("Add a maintenance record")
     st.caption("Fields marked * are required.")
 
-    # Not st.form on purpose: forms defer widget updates until submit, which
-    # would make the live preview impossible.
     with st.container(border=True):
         c1, c2, c3 = st.columns(3)
         c1.text_input("Unit *", key="add_unit", placeholder="e.g. Mixing Unit")
@@ -1839,7 +1811,7 @@ def metric_value(g,metric):
     if metric=='repair count': return len(g)
     if metric=='efficiency %': return time_efficiency(g)
     if metric=='improvement %':
-        return None  # calculated against preceding bucket below
+        return None
     return g[metric].sum()
 
 
@@ -1862,7 +1834,7 @@ def graph_builder(df,key):
     chart=st.selectbox('Chart type',['Line / Curve','Bar','Area'],index=1 if 'bar' in text else 2 if 'area' in text else 0,key=key+'chart'+instruction)
     group=st.selectbox('Compare by',['All','unit','sub_unit','category','technician','supervisor','repair_type'],index=4 if 'technician' in text else 5 if 'supervisor' in text else 0,key=key+'group'+instruction)
     freq=st.selectbox('Time bucket',['Daily','Weekly','Monthly'],index=1,key=key+'freq')
-    current=in_window(scope,start,end); days=(end-start).days+1; previous=in_window(scope,start-timedelta(days=days),start-timedelta(days=1))
+    current=in_window(scope,start,end); days=(end-start).days+1
     if current.empty: st.info('No matching records in selected period.'); return
     for metric in selected:
         records=[]; comparisons=[]
