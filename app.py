@@ -1,47 +1,63 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import io
 import math
 import re
-import gspread
-from google.oauth2.service_account import Credentials
-import plotly.express as px
-import uuid, hmac, threading
-from zoneinfo import ZoneInfo
-from contextlib import contextmanager
+import threading
+import uuid
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
+from zoneinfo import ZoneInfo
 
+import gspread
 import numpy as np
 import pandas as pd
+import plotly.express as px
 import streamlit as st
+from google.oauth2.service_account import Credentials
 
-try:  # openpyxl is needed for .xlsx read/write; CSV works without it
+try:
     import openpyxl  # noqa: F401
-
     OPENPYXL_OK = True
-except ImportError:  # pragma: no cover
+except ImportError:
     OPENPYXL_OK = False
 
 # ---------------------------------------------------------------------------
 # 1. Config & constants
 # ---------------------------------------------------------------------------
-def today_local():
-    return datetime.now(ZoneInfo("Asia/Colombo")).date()
+def now_local() -> datetime:
+    return datetime.now(ZoneInfo("Asia/Colombo"))
+
+
+def today_local() -> date:
+    return now_local().date()
+
 
 CATEGORIES = ["Bearing", "Motor", "Pulley", "Belt", "Sprocket", "Chain"]
 REPAIR_TYPES = ["PM", "Breakdown", "Replacement", "Greasing", "Alignment"]
 PM_EXTRA_TYPES = ["Greasing", "Alignment"]
 STATUSES = ["Overdue", "Due Soon", "OK", "Unknown"]
 
+UTILITY_TYPES = [
+    "Water Flowrate",
+    "Steam Flowrate",
+    "Compressed Air Flowrate",
+    "Fuel / Furnace Oil Flowrate",
+    "Power / Energy Meter",
+    "Boiler Pressure / Temp",
+    "Other Utility",
+]
+UTILITY_UNITS = ["m³/h", "L/min", "kg/h", "ton/h", "CFM", "bar", "°C", "kWh", "Units"]
+
 DUE_SOON_DAYS = 7
-MAX_INTERVAL_DAYS = 36500  # 100 years; keeps date maths safely in range
+MAX_INTERVAL_DAYS = 36500
 MIN_DATE = date(1990, 1, 1)
 MAX_DATE = date(2100, 12, 31)
 
-# Stored (editable) fields, in table order. `id` is added separately.
 FIELDS = [
     "unit",
     "sub_unit",
@@ -57,11 +73,15 @@ FIELDS = [
     "end_time",
     "std_mins",
     "actual_mins",
-    "scheduled_due_date", "days_early", "early_repair_note",
+    "scheduled_due_date",
+    "days_early",
+    "early_repair_note",
 ]
 
 LABELS = {
-    "scheduled_due_date": "Scheduled Due Date", "days_early": "Days Early", "early_repair_note": "Early Repair Note",
+    "scheduled_due_date": "Scheduled Due Date",
+    "days_early": "Days Early",
+    "early_repair_note": "Early Repair Note",
     "unit": "Unit",
     "sub_unit": "Sub-Unit",
     "category": "Category",
@@ -98,7 +118,10 @@ DISPLAY_COLUMNS = [
     "end_time",
     "std_mins",
     "actual_mins",
-    "extra_mins", "scheduled_due_date", "days_early", "early_repair_note",
+    "extra_mins",
+    "scheduled_due_date",
+    "days_early",
+    "early_repair_note",
 ]
 
 STATUS_STYLES = {
@@ -112,7 +135,7 @@ STATUS_COLORS = {
     "OK": "#5cb85c",
     "Unknown": "#9aa5b1",
 }
-PERIOD_COLORS = ["#9aa5b1", "#1f77b4"]  # previous, current
+PERIOD_COLORS = ["#9aa5b1", "#1f77b4"]
 
 HOTSPOT_PERIODS = {
     "All time": None,
@@ -134,8 +157,6 @@ WINDOW_OPTIONS = {
 # 2. Validation helpers
 # ---------------------------------------------------------------------------
 class ValidationError(ValueError):
-    """Raised when a record fails validation. `.errors` holds every problem."""
-
     def __init__(self, errors: list[str]):
         super().__init__("; ".join(errors))
         self.errors = errors
@@ -212,7 +233,6 @@ def calc_duration_mins(start_val: Any, end_val: Any) -> float | None:
 
 
 def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
-    """Validate and normalise a record dict. Raises ValidationError."""
     errors: list[str] = []
     clean: dict[str, Any] = {}
 
@@ -282,7 +302,7 @@ def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
         elif last_date and n:
             due = last_date + timedelta(days=n)
     clean["scheduled_due_date"] = due.isoformat() if due else ""
-    clean["days_early"] = max(0, (due-last_date).days) if due and last_date else ""
+    clean["days_early"] = max(0, (due - last_date).days) if due and last_date else ""
     clean["early_repair_note"] = _cell_text(raw.get("early_repair_note"))
     if errors:
         raise ValidationError(errors)
@@ -290,96 +310,245 @@ def validate_record(raw: dict[str, Any]) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# 3. Database layer
+# 3. Database layer (Maintenance + Utility Backup Google Sheet)
 # ---------------------------------------------------------------------------
 @st.cache_resource
+def gspread_client():
+    creds = Credentials.from_service_account_info(
+        dict(st.secrets["gcp_service_account"]),
+        scopes=[
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ],
+    )
+    return gspread.authorize(creds)
+
+
+@st.cache_resource
 def connection():
-    creds = Credentials.from_service_account_info(dict(st.secrets["gcp_service_account"]), scopes=["https://www.googleapis.com/auth/spreadsheets", "https://www.googleapis.com/auth/drive"])
-    client = gspread.authorize(creds)
+    client = gspread_client()
     name = st.secrets["SHEET_NAME"]
     book = client.open_by_url(name) if name.startswith("https://") else client.open(name)
-    return book.worksheet(st.secrets.get("WORKSHEET_NAME", "Form Responses 1")), threading.RLock()
+    return book.worksheet(st.secrets.get("WORKSHEET_NAME", "Form responses 1")), threading.RLock()
+
+
+@st.cache_resource
+def utility_connection():
+    client = gspread_client()
+    name = st.secrets.get("UTILITY_SHEET_NAME", "Utility_Readings_DB")
+    book = client.open_by_url(name) if name.startswith("https://") else client.open(name)
+    ws_name = st.secrets.get("UTILITY_WORKSHEET_NAME", "Readings")
+    try:
+        ws = book.worksheet(ws_name)
+    except gspread.WorksheetNotFound:
+        ws = book.add_worksheet(title=ws_name, rows=1000, cols=15)
+    return ws, threading.RLock()
+
 
 STORE = ["id"] + FIELDS + ["deleted"]
+UTILITY_STORE = [
+    "id",
+    "reading_date",
+    "reading_time",
+    "meter_point",
+    "utility_type",
+    "reading_value",
+    "flowrate_value",
+    "unit",
+    "operator",
+    "notes",
+    "recorded_at",
+    "deleted",
+]
+
 
 def snapshot():
     ws, _ = connection()
     rows = ws.get_all_values()
     headers = rows[0] if rows else []
     mapping = auto_map_columns(headers)
-    cols = {f: headers.index(h)+1 for f,h in mapping.items() if h is not None}
+    cols = {f: headers.index(h) + 1 for f, h in mapping.items() if h is not None}
     for f in ["id", "deleted"]:
-        matches = [i+1 for i,h in enumerate(headers) if _norm(h)==f]
-        if matches: cols[f]=matches[0]
+        matches = [i + 1 for i, h in enumerate(headers) if _norm(h) == f]
+        if matches:
+            cols[f] = matches[0]
     missing = [f for f in STORE if f not in cols]
     if missing:
-        start = len(headers)+1
-        if ws.col_count < len(headers)+len(missing): ws.add_cols(len(headers)+len(missing)-ws.col_count)
-        ws.update(range_name=f"{gspread.utils.rowcol_to_a1(1,start)}:{gspread.utils.rowcol_to_a1(1,start+len(missing)-1)}", values=[missing])
-        for i,f in enumerate(missing,start): cols[f]=i
+        start = len(headers) + 1
+        if ws.col_count < len(headers) + len(missing):
+            ws.add_cols(len(headers) + len(missing) - ws.col_count)
+        ws.update(
+            range_name=f"{gspread.utils.rowcol_to_a1(1, start)}:{gspread.utils.rowcol_to_a1(1, start + len(missing) - 1)}",
+            values=[missing],
+        )
+        for i, f in enumerate(missing, start):
+            cols[f] = i
         headers += missing
-    result=[]; updates=[]; seen=set()
-    for i,row in enumerate(rows[1:],2):
-        if not any(row): continue
-        rec={f: row[c-1] if c<=len(row) else "" for f,c in cols.items()}
+    result = []
+    updates = []
+    seen = set()
+    for i, row in enumerate(rows[1:], 2):
+        if not any(row):
+            continue
+        rec = {f: row[c - 1] if c <= len(row) else "" for f, c in cols.items()}
         if not rec["id"] or rec["id"] in seen:
-            rec["id"]=uuid.uuid4().hex
-            updates.append({"range":gspread.utils.rowcol_to_a1(i,cols["id"]),"values":[[rec["id"]]]})
+            rec["id"] = uuid.uuid4().hex
+            updates.append({"range": gspread.utils.rowcol_to_a1(i, cols["id"]), "values": [[rec["id"]]]})
         seen.add(rec["id"])
-        if rec["deleted"].lower() not in ("true","1","yes"):
-            result.append((i,rec))
-    if updates: ws.batch_update(updates, value_input_option="RAW")
-    return ws,cols,result
+        if rec["deleted"].lower() not in ("true", "1", "yes"):
+            result.append((i, rec))
+    if updates:
+        ws.batch_update(updates, value_input_option="RAW")
+    return ws, cols, result
+
 
 @st.cache_data(ttl=30)
 def raw_data():
     with connection()[1]:
-        return pd.DataFrame([r for _,r in snapshot()[2]],columns=STORE)
+        return pd.DataFrame([r for _, r in snapshot()[2]], columns=STORE)
+
 
 def load_data(today=None):
-    raw=raw_data()
-    for f in ["category","repair_type"]:
-        raw[f]=raw[f].map(lambda v: _canon(v,CATEGORIES if f=="category" else REPAIR_TYPES))
-    for f in ["last_repair_date","scheduled_due_date"]:
-        raw[f]=raw[f].map(_cell_date)
-    return compute_fields(raw,today)
+    raw = raw_data()
+    for f in ["category", "repair_type"]:
+        raw[f] = raw[f].map(lambda v: _canon(v, CATEGORIES if f == "category" else REPAIR_TYPES))
+    for f in ["last_repair_date", "scheduled_due_date"]:
+        raw[f] = raw[f].map(_cell_date)
+    return compute_fields(raw, today)
+
 
 def insert_records(records):
-    clean=[validate_record(r) for r in records]
-    if not clean: return 0
+    clean = [validate_record(r) for r in records]
+    if not clean:
+        return 0
     with connection()[1]:
-        ws,cols,_=snapshot(); rows=[]
+        ws, cols, _ = snapshot()
+        rows = []
         for rec in clean:
-            row=[""]*max(cols.values()); rec={**rec,"id":uuid.uuid4().hex}
-            for f,v in rec.items(): row[cols[f]-1]=v
+            row = [""] * max(cols.values())
+            rec = {**rec, "id": uuid.uuid4().hex}
+            for f, v in rec.items():
+                row[cols[f] - 1] = v
             rows.append(row)
-        ws.append_rows(rows,value_input_option="RAW",insert_data_option="INSERT_ROWS")
+        ws.append_rows(rows, value_input_option="RAW", insert_data_option="INSERT_ROWS")
         raw_data.clear()
     return len(rows)
 
+
 def insert_record(data):
-    insert_records([data]); return "new"
+    insert_records([data])
+    return "new"
+
 
 def change_record(rid, payload, expected=None):
     with connection()[1]:
-        ws,cols,records=snapshot()
-        for i,rec in records:
-            if rec["id"] != str(rid): continue
-            if expected is not None and rec != expected: raise ValueError("Record changed by another user. Refresh and reopen it.")
-            ws.batch_update([{"range":gspread.utils.rowcol_to_a1(i,cols[f]),"values":[[v]]} for f,v in payload.items()],value_input_option="RAW")
-            raw_data.clear(); return True
+        ws, cols, records = snapshot()
+        for i, rec in records:
+            if rec["id"] != str(rid):
+                continue
+            if expected is not None and rec != expected:
+                raise ValueError("Record changed by another user. Refresh and reopen it.")
+            ws.batch_update(
+                [{"range": gspread.utils.rowcol_to_a1(i, cols[f]), "values": [[v]]} for f, v in payload.items()],
+                value_input_option="RAW",
+            )
+            raw_data.clear()
+            return True
     return False
 
-def update_record(record_id,data): return change_record(record_id,validate_record(data))
-def delete_record(record_id): return change_record(record_id,{"deleted":"TRUE"})
+
+def update_record(record_id, data):
+    return change_record(record_id, validate_record(data))
+
+
+def delete_record(record_id):
+    return change_record(record_id, {"deleted": "TRUE"})
+
+
 def get_record(record_id):
-    with connection()[1]: return next((r for _,r in snapshot()[2] if r["id"]==str(record_id)),None)
+    with connection()[1]:
+        return next((r for _, r in snapshot()[2] if r["id"] == str(record_id)), None)
+
+
+# ---- Utility Sheet Operations ---------------------------------------------
+def utility_snapshot():
+    ws, _ = utility_connection()
+    rows = ws.get_all_values()
+    headers = rows[0] if rows else []
+    cols = {}
+    for f in UTILITY_STORE:
+        matches = [i + 1 for i, h in enumerate(headers) if _norm(h) == f]
+        if matches:
+            cols[f] = matches[0]
+    missing = [f for f in UTILITY_STORE if f not in cols]
+    if missing:
+        start = len(headers) + 1
+        if ws.col_count < len(headers) + len(missing):
+            ws.add_cols(len(headers) + len(missing) - ws.col_count)
+        ws.update(
+            range_name=f"{gspread.utils.rowcol_to_a1(1, start)}:{gspread.utils.rowcol_to_a1(1, start + len(missing) - 1)}",
+            values=[missing],
+        )
+        for i, f in enumerate(missing, start):
+            cols[f] = i
+    result = []
+    for i, row in enumerate(rows[1:], 2):
+        if not any(row):
+            continue
+        rec = {f: row[c - 1] if c <= len(row) else "" for f, c in cols.items()}
+        if rec.get("deleted", "").lower() not in ("true", "1", "yes"):
+            result.append((i, rec))
+    return ws, cols, result
+
+
+@st.cache_data(ttl=20)
+def load_utility_data() -> pd.DataFrame:
+    with utility_connection()[1]:
+        df = pd.DataFrame([r for _, r in utility_snapshot()[2]], columns=UTILITY_STORE)
+    if df.empty:
+        return df
+    df["reading_value"] = pd.to_numeric(df["reading_value"], errors="coerce")
+    df["flowrate_value"] = pd.to_numeric(df["flowrate_value"], errors="coerce")
+    df["dt_sort"] = pd.to_datetime(
+        df["reading_date"].astype(str) + " " + df["reading_time"].astype(str),
+        errors="coerce",
+    )
+    df = df.sort_values(["dt_sort", "recorded_at"], ascending=[False, False]).reset_index(drop=True)
+    return df
+
+
+def insert_utility_reading(rec: dict[str, Any]) -> None:
+    with utility_connection()[1]:
+        ws, cols, _ = utility_snapshot()
+        row = [""] * max(cols.values())
+        full_rec = {
+            **rec,
+            "id": uuid.uuid4().hex[:10],
+            "recorded_at": now_local().strftime("%Y-%m-%d %H:%M:%S"),
+            "deleted": "",
+        }
+        for f, v in full_rec.items():
+            if f in cols:
+                row[cols[f] - 1] = v
+        ws.append_rows([row], value_input_option="RAW", insert_data_option="INSERT_ROWS")
+        load_utility_data.clear()
+
+
+def delete_utility_reading(rid: str) -> bool:
+    with utility_connection()[1]:
+        ws, cols, records = utility_snapshot()
+        for i, rec in records:
+            if rec["id"] == str(rid):
+                ws.update_cell(i, cols["deleted"], "TRUE")
+                load_utility_data.clear()
+                return True
+    return False
+
 
 # ---------------------------------------------------------------------------
-# 4. Calculation helpers (pure pandas)
+# 4. Calculation helpers
 # ---------------------------------------------------------------------------
 def compute_status(next_date: date | None, today: date | None = None) -> str:
-    """Status for a single next-repair date (used by the live preview)."""
     if next_date is None:
         return "Unknown"
     today = today or today_local()
@@ -391,7 +560,6 @@ def compute_status(next_date: date | None, today: date | None = None) -> str:
 
 
 def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame:
-    """Add next_repair_date, status and extra_mins; tolerate bad/missing values."""
     df = raw.copy()
     today_ts = pd.Timestamp(today or today_local()).normalize()
 
@@ -409,7 +577,6 @@ def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame
         parsed = df[col].map(_to_float)
         df[col] = pd.to_numeric(parsed, errors="coerce").fillna(0.0).astype(float)
 
-    # Auto-calculate actual_mins from start_time & end_time when actual_mins is 0/missing
     for idx_row, r in df.iterrows():
         if float(r["actual_mins"]) <= 0.0:
             dur = calc_duration_mins(r["start_time"], r["end_time"])
@@ -419,7 +586,7 @@ def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame
     df["last_repair_date"] = pd.to_datetime(
         df["last_repair_date"], format="%Y-%m-%d", errors="coerce"
     )
-    safe_interval = interval.where(interval.between(1,MAX_INTERVAL_DAYS) & (interval % 1 == 0))
+    safe_interval = interval.where(interval.between(1, MAX_INTERVAL_DAYS) & (interval % 1 == 0))
     df["next_repair_date"] = df["last_repair_date"] + pd.to_timedelta(safe_interval, unit="D")
 
     nxt = df["next_repair_date"]
@@ -434,9 +601,11 @@ def compute_fields(raw: pd.DataFrame, today: date | None = None) -> pd.DataFrame
     )
     df["extra_mins"] = (df["actual_mins"] - df["std_mins"]).round(2)
     df["scheduled_due_date"] = pd.to_datetime(df["scheduled_due_date"], errors="coerce")
-    inferred = df["last_repair_date"] + pd.to_timedelta(pd.to_numeric(df["days_early"],errors="coerce").clip(0,MAX_INTERVAL_DAYS),unit="D")
+    inferred = df["last_repair_date"] + pd.to_timedelta(
+        pd.to_numeric(df["days_early"], errors="coerce").clip(0, MAX_INTERVAL_DAYS), unit="D"
+    )
     df["scheduled_due_date"] = df["scheduled_due_date"].fillna(inferred)
-    df["days_early"] = (df["scheduled_due_date"]-df["last_repair_date"]).dt.days.clip(lower=0).astype("Int64")
+    df["days_early"] = (df["scheduled_due_date"] - df["last_repair_date"]).dt.days.clip(lower=0).astype("Int64")
     return df
 
 
@@ -451,7 +620,6 @@ def apply_filters(
     date_to: date | None = None,
     supervisor: str = "All",
 ) -> pd.DataFrame:
-    """Filters for the Main Dashboard. Dates apply to last_repair_date (inclusive)."""
     out = df
     if unit != "All":
         out = out[out["unit"] == unit]
@@ -477,7 +645,6 @@ def apply_filters(
 
 
 def to_display(df: pd.DataFrame) -> pd.DataFrame:
-    """Format a computed DataFrame for on-screen display / CSV export."""
     out = df[DISPLAY_COLUMNS].copy()
     for col in ("last_repair_date", "next_repair_date", "scheduled_due_date"):
         out[col] = out[col].dt.strftime("%Y-%m-%d").fillna("")
@@ -489,8 +656,21 @@ def to_display(df: pd.DataFrame) -> pd.DataFrame:
 
 def highlight_rows(row: pd.Series) -> list[str]:
     extra = row.get("extra_mins", row.get("avg_extra", 0))
-    style = "background-color:#dcfce7;color:#166534" if extra < 0 else "background-color:#fee2e2;color:#991b1b" if extra > 0 else ""
-    return [STATUS_STYLES.get(row.get("status"), "") if c=="status" else style if c in ("actual_mins","extra_mins","avg_extra","avg_actual") else "" for c in row.index]
+    style = (
+        "background-color:#dcfce7;color:#166534"
+        if extra < 0
+        else "background-color:#fee2e2;color:#991b1b"
+        if extra > 0
+        else ""
+    )
+    return [
+        STATUS_STYLES.get(row.get("status"), "")
+        if c == "status"
+        else style
+        if c in ("actual_mins", "extra_mins", "avg_extra", "avg_actual")
+        else ""
+        for c in row.index
+    ]
 
 
 def is_na(value: Any) -> bool:
@@ -511,20 +691,16 @@ def fmt_pct(value: Any, signed: bool = True) -> str:
 
 
 def fmt_delta(diff: float, digits: int = 0) -> str:
-    """Delta label for st.metric (a leading +/- gives it colour)."""
     if abs(diff) < 10 ** (-digits) / 2:
         return "0"
     return f"{diff:+,.{digits}f}"
 
 
-# ---- PM helpers -----------------------------------------------------------
 def pm_scope(df: pd.DataFrame, include_extra: list[str]) -> pd.DataFrame:
-    """Records that count as preventive maintenance: PM (+ optional Greasing/Alignment)."""
     return df[df["repair_type"].isin(["PM"] + list(include_extra))]
 
 
 def pm_kpis(scope: pd.DataFrame) -> dict[str, Any]:
-    """KPIs for a PM scope. Compliance = share of PM tasks with a known due date that are not overdue."""
     total = len(scope)
     overdue = int((scope["status"] == "Overdue").sum())
     due_soon = int((scope["status"] == "Due Soon").sum())
@@ -540,12 +716,10 @@ def pm_kpis(scope: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-# ---- Hotspot helpers ------------------------------------------------------
 HOTSPOT_COLUMNS = ["rank", "name", "breakdowns", "quantity", "extra_mins", "share_pct"]
 
 
 def hotspot_table(bd: pd.DataFrame, by: list[str]) -> pd.DataFrame:
-    """Rank groups of breakdown records by count, with quantity, extra mins and % share."""
     if bd.empty:
         return pd.DataFrame(columns=HOTSPOT_COLUMNS)
     g = bd.groupby(by, as_index=False).agg(
@@ -556,18 +730,14 @@ def hotspot_table(bd: pd.DataFrame, by: list[str]) -> pd.DataFrame:
     g["name"] = g[by].astype(str).agg(" › ".join, axis=1)
     total = g["breakdowns"].sum()
     g["share_pct"] = (g["breakdowns"] / total * 100) if total else 0.0
-    g = g.sort_values(
-        ["breakdowns", "extra_mins"], ascending=[False, False], kind="mergesort"
-    ).reset_index(drop=True)
+    g = g.sort_values(["breakdowns", "extra_mins"], ascending=[False, False], kind="mergesort").reset_index(drop=True)
     g.insert(0, "rank", range(1, len(g) + 1))
     g["extra_mins"] = g["extra_mins"].round(1)
     g["share_pct"] = g["share_pct"].round(1)
     return g[HOTSPOT_COLUMNS]
 
 
-# ---- Period-over-period helpers --------------------------------------------
 def window_bounds(days: int, today: date | None = None) -> tuple[date, date, date, date]:
-    """(prev_start, prev_end, cur_start, cur_end); both windows are `days` long, inclusive."""
     today = today or today_local()
     cur_start = today - timedelta(days=days - 1)
     prev_end = cur_start - timedelta(days=1)
@@ -581,7 +751,6 @@ def in_window(df: pd.DataFrame, start: date, end: date) -> pd.DataFrame:
 
 
 def improvement_pct(previous: float | None, current: float | None) -> float | None:
-    """% reduction vs the previous period (positive = improvement). None if no baseline."""
     if is_na(previous) or is_na(current) or previous <= 0:
         return None
     return (previous - current) / previous * 100
@@ -590,7 +759,6 @@ def improvement_pct(previous: float | None, current: float | None) -> float | No
 def compare_periods(
     sub: pd.DataFrame, days: int, extra_all: bool = False, today: date | None = None
 ) -> dict[str, Any]:
-    """Breakdown count and extra downtime for the current vs previous window."""
     ps, pe, cs, ce = window_bounds(days, today)
 
     def stats(window: pd.DataFrame) -> tuple[int, float]:
@@ -612,7 +780,6 @@ def compare_periods(
 def build_trend(
     sub: pd.DataFrame, days: int, extra_all: bool = False, today: date | None = None
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Bucketed breakdown counts and extra mins across both windows, split by period."""
     ps, _pe, cs, ce = window_bounds(days, today)
     bucket_days = 1 if days <= 30 else 7
     n_days = 2 * days
@@ -646,7 +813,6 @@ def build_trend(
     return pivot(bd, "count"), pivot(extra_src, "extra")
 
 
-# ---- Technician helpers ------------------------------------------------------
 TECH_COLUMNS = [
     "technician",
     "tasks",
@@ -664,7 +830,6 @@ TECH_COLUMNS = [
 
 
 def time_efficiency(g: pd.DataFrame) -> float | None:
-    """Standard minutes as a % of actual minutes (100% = on standard, >100% = faster)."""
     total_actual = float(g["actual_mins"].sum())
     if total_actual <= 0:
         return None
@@ -672,7 +837,6 @@ def time_efficiency(g: pd.DataFrame) -> float | None:
 
 
 def efficiency_improvement(base: float | None, recent: float | None) -> float | None:
-    """Relative change in efficiency, baseline -> recent (positive = faster than before)."""
     if is_na(base) or is_na(recent) or base <= 0:
         return None
     return (recent / base - 1) * 100
@@ -685,8 +849,6 @@ def tech_summary(
     min_tasks: int = 2,
     today: date | None = None,
 ) -> pd.DataFrame:
-    """Per-technician stats. mode='half': recent half vs earlier half of tasks;
-    mode='period': last `days` vs previous `days`."""
     rows = []
     for tech, g in df.groupby("technician"):
         if mode == "period":
@@ -758,15 +920,12 @@ def _norm(text: Any) -> str:
 
 
 def auto_map_columns(columns: list[str]) -> dict[str, str | None]:
-    """Guess which uploaded column feeds each database field."""
     normalised = {c: _norm(c) for c in columns}
     used: set[str] = set()
     mapping: dict[str, str | None] = {}
     for field in FIELDS:
         candidates = {_norm(field), _norm(LABELS[field])} | set(IMPORT_ALIASES.get(field, []))
-        match = next(
-            (c for c in columns if c not in used and normalised[c] in candidates), None
-        )
+        match = next((c for c in columns if c not in used and normalised[c] in candidates), None)
         mapping[field] = match
         if match:
             used.add(match)
@@ -800,20 +959,19 @@ def _canon(value: Any, options: list[str]) -> str:
 def _cell_date(value: Any) -> date | None:
     if _is_blank(value):
         return None
-    if isinstance(value, datetime):  # includes pd.Timestamp
+    if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
         return value
     text = str(value).strip()
-    parsed = _to_date(text)  # strict YYYY-MM-DD first
+    parsed = _to_date(text)
     if parsed:
         return parsed
-    ts = pd.to_datetime(text, errors="coerce", dayfirst=True)  # e.g. 25/12/2026
+    ts = pd.to_datetime(text, errors="coerce", dayfirst=True)
     return None if pd.isna(ts) else ts.date()
 
 
 def coerce_import_row(raw: dict[str, Any]) -> dict[str, Any]:
-    """Normalise one uploaded row into the shape validate_record expects."""
     out: dict[str, Any] = {f: _cell_text(raw.get(f)) for f in TEXT_REQUIRED}
     out["supervisor"] = _cell_text(raw.get("supervisor"))
     out["start_time"] = _format_time_str(raw.get("start_time"))
@@ -828,7 +986,8 @@ def coerce_import_row(raw: dict[str, Any]) -> dict[str, Any]:
         if dur is not None:
             out["actual_mins"] = dur
     out["last_repair_date"] = _cell_date(raw.get("last_repair_date"))
-    for f in ("scheduled_due_date","days_early","early_repair_note"): out[f]=raw.get(f)
+    for f in ("scheduled_due_date", "days_early", "early_repair_note"):
+        out[f] = raw.get(f)
     return out
 
 
@@ -849,14 +1008,13 @@ def existing_keys():
 
 
 def prepare_import(mapped: pd.DataFrame) -> tuple[list[dict], list[dict], list[dict]]:
-    """Validate mapped rows. Returns (valid, duplicates, errors)."""
     db_keys = existing_keys()
     file_keys: set[tuple] = set()
     valid: list[dict] = []
     dupes: list[dict] = []
     errors: list[dict] = []
     for idx, row in mapped.iterrows():
-        row_no = int(idx) + 2  # header is row 1
+        row_no = int(idx) + 2
         try:
             clean = validate_record(coerce_import_row(row.to_dict()))
         except ValidationError as exc:
@@ -876,7 +1034,6 @@ def prepare_import(mapped: pd.DataFrame) -> tuple[list[dict], list[dict], list[d
 def build_mapped(
     upload: pd.DataFrame, mapping: dict[str, str | None], defaults: dict[str, Any]
 ) -> pd.DataFrame:
-    """Build a DataFrame with one column per database field."""
     data: dict[str, pd.Series] = {}
     for field in FIELDS:
         col = mapping.get(field)
@@ -888,7 +1045,6 @@ def build_mapped(
 
 
 def read_upload(uploaded: Any, sheet: str | None = None) -> pd.DataFrame:
-    """Read an uploaded .xlsx/.csv into a DataFrame of raw (object) cell values."""
     name = uploaded.name.lower()
     data = uploaded.getvalue()
     if name.endswith(".csv"):
@@ -911,7 +1067,6 @@ def filter_upload(
     filter_col: str | None,
     filter_vals: list[str],
 ) -> pd.DataFrame:
-    """Read-only lookup on the uploaded data (all columns as text)."""
     out = text
     keyword = (keyword or "").strip()
     if keyword:
@@ -925,7 +1080,6 @@ def filter_upload(
 
 
 def build_template_bytes() -> bytes:
-    """Excel template whose columns match the database fields."""
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -936,7 +1090,25 @@ def build_template_bytes() -> bytes:
     ws.title = "Records"
     ws.append(FIELDS)
     ws.append(
-        ["Mixing Unit", "Main Conveyor", "Bearing", "6205-2RS", 4, today_local(), 90, "PM", "A. Perera", "Sup. Silva", "08:00", "08:50", 45, 50]
+        [
+            "Mixing Unit",
+            "Main Conveyor",
+            "Bearing",
+            "6205-2RS",
+            4,
+            today_local(),
+            90,
+            "PM",
+            "A. Perera",
+            "Sup. Silva",
+            "08:00",
+            "08:50",
+            45,
+            50,
+            "",
+            "",
+            "",
+        ]
     )
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
@@ -960,36 +1132,15 @@ def build_template_bytes() -> bytes:
     add_validation(DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0"), "std_mins")
     add_validation(DataValidation(type="decimal", operator="greaterThanOrEqual", formula1="0"), "actual_mins")
 
-    guide = wb.create_sheet("Instructions")
-    for line in [
-        ["Column", "Rules"],
-        ["unit, sub_unit, size_spec, technician", "Required text."],
-        ["supervisor", "Optional supervisor name."],
-        ["start_time, end_time", "Optional HH:MM time (e.g. 08:00, 09:30)."],
-        ["category", "One of: " + ", ".join(CATEGORIES)],
-        ["repair_type", "One of: " + ", ".join(REPAIR_TYPES)],
-        ["quantity", "Whole number, 0 or more."],
-        ["last_repair_date", "A real Excel date, or text as YYYY-MM-DD."],
-        ["interval_days", f"Whole number, 1 to {MAX_INTERVAL_DAYS}."],
-        ["std_mins, actual_mins", "Numbers, 0 or more (minutes)."],
-        ["", "Delete the example row on the Records sheet before importing real data."],
-    ]:
-        guide.append(line)
-    guide.column_dimensions["A"].width = 38
-    guide.column_dimensions["B"].width = 70
-    for cell in guide[1]:
-        cell.font = Font(bold=True)
-
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
 # ---------------------------------------------------------------------------
-# 6. UI helpers
+# 6. UI helpers & Top Reading Time Banner
 # ---------------------------------------------------------------------------
 def show_df(data: Any) -> None:
-    """st.dataframe at full width, compatible with old and new Streamlit."""
     try:
         st.dataframe(data, hide_index=True, width="stretch")
     except Exception:
@@ -997,7 +1148,6 @@ def show_df(data: Any) -> None:
 
 
 def bar_chart(data: Any, colors: list[str] | None = None) -> None:
-    """st.bar_chart with optional colours (ignored on Streamlit versions without them)."""
     if colors:
         try:
             st.bar_chart(data, color=colors)
@@ -1015,13 +1165,87 @@ def render_flash() -> None:
     flash = st.session_state.pop("_flash", None)
     if flash:
         kind, message = flash
-        {"success": st.success, "error": st.error, "warning": st.warning}.get(
-            kind, st.info
-        )(message)
+        {"success": st.success, "error": st.error, "warning": st.warning}.get(kind, st.info)(message)
 
 
 def format_errors(exc: ValidationError) -> str:
     return "Please fix the following:\n\n" + "\n".join(f"- {e}" for e in exc.errors)
+
+
+def render_top_reading_banner(maint_df: pd.DataFrame | None = None) -> None:
+    """Display the latest reading timestamps right at the top of the app."""
+    current_sl_time = now_local().strftime("%Y-%m-%d %I:%M %p")
+    util_stamp = "No utility readings yet"
+    latest_flow_info = ""
+
+    try:
+        u_df = load_utility_data()
+        if not u_df.empty:
+            latest = u_df.iloc[0]
+            r_date = latest.get("reading_date", "")
+            r_time = latest.get("reading_time", "")
+            m_point = latest.get("meter_point", "")
+            f_val = latest.get("flowrate_value", "")
+            r_val = latest.get("reading_value", "")
+            unit_lbl = latest.get("unit", "")
+            val_txt = (
+                f"Flowrate: {f_val}"
+                if pd.notna(f_val) and str(f_val) != ""
+                else f"Reading: {r_val}"
+            )
+            util_stamp = f"{r_date} @ {r_time}"
+            latest_flow_info = f"({m_point} — {val_txt} {unit_lbl})"
+    except Exception:
+        util_stamp = "Utility Sheet not connected yet"
+
+    maint_stamp = "No maintenance records"
+    if maint_df is not None and not maint_df.empty:
+        valid_dates = maint_df["last_repair_date"].dropna()
+        if not valid_dates.empty:
+            latest_m = maint_df.loc[valid_dates.idxmax()]
+            d_str = latest_m["last_repair_date"].strftime("%Y-%m-%d")
+            t_str = latest_m.get("end_time") or latest_m.get("start_time") or ""
+            maint_stamp = f"{d_str} {t_str}".strip()
+
+    st.markdown(
+        f"""
+        <div style="
+            background: linear-gradient(90deg, #0f172a 0%, #1e293b 100%);
+            border-left: 5px solid #22c55e;
+            border-radius: 10px;
+            padding: 12px 18px;
+            margin-bottom: 14px;
+            color: #f8fafc;
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            align-items: center;
+            gap: 12px;
+        ">
+            <div>
+                <div style="font-size: 0.78rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.06em;">
+                    ⏱️ Latest Utility / Flowrate Reading Time
+                </div>
+                <div style="font-size: 1.08rem; font-weight: 700; color: #4ade80;">
+                    {util_stamp} <span style="font-size: 0.88rem; font-weight: 400; color: #e2e8f0;">{latest_flow_info}</span>
+                </div>
+            </div>
+            <div>
+                <div style="font-size: 0.78rem; color: #94a3b8; text-transform: uppercase; letter-spacing: 0.06em;">
+                    🛠️ Latest Maintenance Log
+                </div>
+                <div style="font-size: 0.98rem; font-weight: 600; color: #38bdf8;">
+                    {maint_stamp}
+                </div>
+            </div>
+            <div style="text-align: right;">
+                <div style="font-size: 0.78rem; color: #94a3b8;">Current Sri Lanka Time</div>
+                <div style="font-size: 0.92rem; font-weight: 600; color: #f1f5f9;">{current_sl_time}</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 def add_form_defaults() -> dict[str, Any]:
@@ -1040,7 +1264,9 @@ def add_form_defaults() -> dict[str, Any]:
         "add_end_time": time(8, 30),
         "add_std_mins": 0.0,
         "add_actual_mins": 30.0,
-        "add_scheduled_due_date": "", "add_days_early": "", "add_early_repair_note": "",
+        "add_scheduled_due_date": "",
+        "add_days_early": "",
+        "add_early_repair_note": "",
     }
 
 
@@ -1064,7 +1290,6 @@ def sync_actual_from_times() -> None:
 
 
 def on_save_new() -> None:
-    """Callback for the Add Record button (runs before the next rerun)."""
     sync_actual_from_times()
     payload = {f: st.session_state.get(f"add_{f}") for f in FIELDS}
     try:
@@ -1081,7 +1306,6 @@ def on_save_new() -> None:
 def preview_calc(
     last: Any, interval: Any, std: Any, actual: Any
 ) -> tuple[date | None, str, float | None]:
-    """Live-preview values for the Add form. Never raises."""
     last_date = _to_date(last)
     days = _to_int(interval)
     next_date = None
@@ -1100,7 +1324,6 @@ def sorted_unique(series: pd.Series) -> list[str]:
 # Login Portal Styling & Image Helper
 # ---------------------------------------------------------------------------
 def _find_logo_data_uri() -> str:
-    """Locate the Lalan logo image file in the repo and convert it to a data URI."""
     candidates = [
         Path("R.jpg"),
         Path("assets/R.jpg"),
@@ -1116,13 +1339,7 @@ def _find_logo_data_uri() -> str:
     for p in candidates:
         if p.exists() and p.is_file():
             ext = p.suffix.lower().lstrip(".")
-            mime = (
-                "image/png"
-                if ext == "png"
-                else "image/webp"
-                if ext == "webp"
-                else "image/jpeg"
-            )
+            mime = "image/png" if ext == "png" else "image/webp" if ext == "webp" else "image/jpeg"
             encoded = base64.b64encode(p.read_bytes()).decode("utf-8")
             return f"data:{mime};base64,{encoded}"
     return ""
@@ -1223,8 +1440,8 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
             <div class="login-brand-card">
                 {logo_html}
                 <div class="login-company">Lalan Rubbers - Katunayake</div>
-                <h1 class="login-title">Plant Maintenance Tracker</h1>
-                <div class="login-subtitle">Maintenance &amp; Reliability Portal · V3 Cloud</div>
+                <h1 class="login-title">Plant Maintenance &amp; Utility Portal</h1>
+                <div class="login-subtitle">Admin &amp; Flowrate Operators · V3 Cloud</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1232,7 +1449,7 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
 
         with st.form("login"):
             st.markdown("#### Portal Sign In")
-            username = st.text_input("User ID (optional if using legacy password)").strip().lower()
+            username = st.text_input("User ID (e.g. admin / flowrate)").strip().lower()
             entered = st.text_input("Password", type="password")
             login = st.form_submit_button("Sign in", use_container_width=True)
 
@@ -1253,6 +1470,183 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
                 st.rerun()
             else:
                 st.error("Invalid User ID or Password")
+
+
+# ---------------------------------------------------------------------------
+# Utility & Flowrate Readings Tab (Add, View History, Export CSV, Admin Delete)
+# ---------------------------------------------------------------------------
+def render_utility_tab(current_user: str, user_role: str) -> None:
+    st.subheader("💧 Utility & Flowrate Readings")
+    st.caption(
+        f"All readings are backed up directly to Google Sheet: **{st.secrets.get('UTILITY_SHEET_NAME', 'Utility_Readings_DB')}**"
+    )
+
+    try:
+        u_df = load_utility_data()
+    except Exception as exc:
+        st.error(
+            f"Could not connect to Utility Google Sheet ({type(exc).__name__}: {exc}). "
+            "Check UTILITY_SHEET_NAME in Secrets and ensure the Service Account has Editor access."
+        )
+        return
+
+    # --- Section 1: Add New Reading ---
+    with st.expander("➕ Add New Utility / Flowrate Reading", expanded=True):
+        with st.form("utility_add_form", clear_on_submit=True):
+            c1, c2, c3 = st.columns(3)
+            r_date = c1.date_input("Reading Date *", value=today_local(), min_value=MIN_DATE, max_value=MAX_DATE)
+            r_time = c2.time_input("Reading Time *", value=now_local().time())
+            meter_point = c3.text_input("Meter / Line / Point Name *", placeholder="e.g. Main Water Line 01 / Boiler Flow")
+
+            c4, c5, c6, c7 = st.columns(4)
+            u_type = c4.selectbox("Utility Type *", UTILITY_TYPES)
+            reading_val = c5.number_input("Totalizer / Meter Reading", min_value=0.0, step=0.1, format="%.2f")
+            flowrate_val = c6.number_input("Flowrate / Instant Value", min_value=0.0, step=0.1, format="%.2f")
+            unit_val = c7.selectbox("Unit *", UTILITY_UNITS)
+
+            c8, c9 = st.columns([1, 2])
+            operator_name = c8.text_input("Operator / Reader Name *", value=current_user)
+            notes = c9.text_input("Remarks / Shift Notes (optional)", placeholder="e.g. Morning shift reading")
+
+            submitted = st.form_submit_button("💾 Save Reading to Backup Sheet", type="primary")
+
+        if submitted:
+            if not meter_point.strip() or not operator_name.strip():
+                st.error("Meter / Line Name and Operator Name are required.")
+            else:
+                try:
+                    insert_utility_reading(
+                        {
+                            "reading_date": r_date.isoformat(),
+                            "reading_time": r_time.strftime("%H:%M"),
+                            "meter_point": meter_point.strip(),
+                            "utility_type": u_type,
+                            "reading_value": reading_val,
+                            "flowrate_value": flowrate_val,
+                            "unit": unit_val,
+                            "operator": operator_name.strip(),
+                            "notes": notes.strip(),
+                        }
+                    )
+                except Exception as exc:
+                    st.error(f"Failed to save reading: {exc}")
+                else:
+                    set_flash("success", f"Reading saved for {meter_point.strip()} ({r_date.isoformat()} {r_time.strftime('%H:%M')}).")
+                    st.rerun()
+
+    st.markdown("---")
+    st.markdown("### 📜 Readings History & Export")
+
+    if u_df.empty:
+        st.info("No utility readings recorded yet. Use the form above to add the first reading.")
+        return
+
+    # --- Section 2: Filter History ---
+    f1, f2, f3, f4 = st.columns([2, 2, 2, 2])
+    meter_opts = ["All"] + sorted_unique(u_df["meter_point"])
+    sel_meter = f1.selectbox("Filter by Meter / Point", meter_opts, key="u_f_meter")
+    sel_type = f2.selectbox("Filter by Utility Type", ["All"] + UTILITY_TYPES, key="u_f_type")
+    u_kw = f3.text_input("Search (operator, notes, meter…)", key="u_f_kw")
+    use_u_dates = f4.checkbox("Filter by Date Range", value=False, key="u_f_usedates")
+
+    filtered_u = u_df.copy()
+    if sel_meter != "All":
+        filtered_u = filtered_u[filtered_u["meter_point"] == sel_meter]
+    if sel_type != "All":
+        filtered_u = filtered_u[filtered_u["utility_type"] == sel_type]
+    if u_kw.strip():
+        kw = u_kw.strip()
+        mask = pd.Series(False, index=filtered_u.index)
+        for col in ("meter_point", "utility_type", "operator", "notes", "unit"):
+            mask |= filtered_u[col].astype(str).str.contains(kw, case=False, regex=False, na=False)
+        filtered_u = filtered_u[mask]
+
+    if use_u_dates:
+        d1, d2 = st.columns(2)
+        u_start = d1.date_input("From Date", value=today_local() - timedelta(days=7), key="u_d_start")
+        u_end = d2.date_input("To Date", value=today_local(), key="u_d_end")
+        if u_start <= u_end:
+            filtered_u = filtered_u[
+                (filtered_u["reading_date"] >= u_start.isoformat())
+                & (filtered_u["reading_date"] <= u_end.isoformat())
+            ]
+        else:
+            st.error("From Date must be on or before To Date.")
+
+    # KPI Summary
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Total Readings Shown", len(filtered_u))
+    latest_row = filtered_u.iloc[0] if not filtered_u.empty else None
+    m2.metric(
+        "Latest Reading Time",
+        f"{latest_row['reading_date']} {latest_row['reading_time']}" if latest_row is not None else "—",
+    )
+    avg_flow = filtered_u["flowrate_value"].dropna().mean() if not filtered_u.empty else None
+    m3.metric("Average Flowrate (filtered)", f"{avg_flow:,.2f}" if pd.notna(avg_flow) else "N/A")
+
+    show_cols = [
+        "id",
+        "reading_date",
+        "reading_time",
+        "meter_point",
+        "utility_type",
+        "reading_value",
+        "flowrate_value",
+        "unit",
+        "operator",
+        "notes",
+        "recorded_at",
+    ]
+    display_u = filtered_u[show_cols].copy()
+    show_df(display_u)
+
+    # --- Section 3: Export History Data ---
+    ex1, ex2 = st.columns(2)
+    ex1.download_button(
+        "⬇️ Export Filtered History (CSV)",
+        data=display_u.to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"utility_readings_filtered_{today_local():%Y%m%d}.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+    ex2.download_button(
+        "⬇️ Export ALL History Backup (CSV)",
+        data=u_df[show_cols].to_csv(index=False).encode("utf-8-sig"),
+        file_name=f"utility_readings_all_{today_local():%Y%m%d}.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    # Trend Chart if a specific meter is selected
+    if sel_meter != "All" and not filtered_u.empty:
+        chart_df = filtered_u.dropna(subset=["dt_sort"]).sort_values("dt_sort")
+        if not chart_df.empty and chart_df["flowrate_value"].notna().any():
+            st.markdown(f"#### 📈 Flowrate Trend — {sel_meter}")
+            fig = px.line(
+                chart_df,
+                x="dt_sort",
+                y="flowrate_value",
+                markers=True,
+                labels={"dt_sort": "Date & Time", "flowrate_value": f"Flowrate ({chart_df['unit'].iloc[-1]})"},
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+    # Admin-only delete option for Utility readings
+    if user_role == "admin" and not u_df.empty:
+        with st.expander("🗑️ Admin: Delete an incorrect utility reading"):
+            del_id = st.selectbox(
+                "Select reading to delete",
+                u_df["id"].tolist(),
+                format_func=lambda x: (
+                    f"{u_df.loc[u_df['id'] == x, 'reading_date'].iloc[0]} "
+                    f"{u_df.loc[u_df['id'] == x, 'reading_time'].iloc[0]} · "
+                    f"{u_df.loc[u_df['id'] == x, 'meter_point'].iloc[0]} ({x})"
+                ),
+            )
+            if st.button("Confirm Delete Utility Reading"):
+                if delete_utility_reading(del_id):
+                    set_flash("success", "Utility reading deleted.")
+                    st.rerun()
 
 
 # ---------------------------------------------------------------------------
@@ -1324,8 +1718,9 @@ def render_search_tab(df: pd.DataFrame) -> None:
     net_extra = float(filtered["extra_mins"].sum())
     k4.metric(
         "Net Extra Time (min)",
-        f"{net_extra:+,.1f}", delta=f"{net_extra:+.1f}" if net_extra else None, delta_color="inverse",
-        help="Sum of (actual − standard) minutes. Positive = extra time taken, negative = time saved.",
+        f"{net_extra:+,.1f}",
+        delta=f"{net_extra:+.1f}" if net_extra else None,
+        delta_color="inverse",
     )
 
     if filtered.empty:
@@ -1354,13 +1749,7 @@ def render_pm_tab(df: pd.DataFrame) -> None:
         return
 
     c1, c2, c3 = st.columns([3, 2, 2])
-    extras = c1.multiselect(
-        "Also count these as preventive work",
-        PM_EXTRA_TYPES,
-        default=[],
-        key="pm_extra",
-        help="By default only Repair Type = PM is included.",
-    )
+    extras = c1.multiselect("Also count these as preventive work", PM_EXTRA_TYPES, default=[], key="pm_extra")
     unit = c2.selectbox("Unit", ["All"] + sorted_unique(df["unit"]), key="pm_unit")
     category = c3.selectbox("Category", ["All"] + CATEGORIES, key="pm_cat")
 
@@ -1380,11 +1769,7 @@ def render_pm_tab(df: pd.DataFrame) -> None:
     m1.metric("Total PM Tasks", k["total"])
     m2.metric("Overdue PMs", k["overdue"])
     m3.metric(f"Due Soon PMs (≤ {DUE_SOON_DAYS} d)", k["due_soon"])
-    m4.metric(
-        "PM Compliance %",
-        fmt_pct(k["compliance"], signed=False),
-        help="Share of PM tasks (with a valid due date) that are not overdue.",
-    )
+    m4.metric("PM Compliance %", fmt_pct(k["compliance"], signed=False))
     if k["avg_actual"] is None:
         m5.metric("Avg PM Duration", "N/A")
     else:
@@ -1393,7 +1778,6 @@ def render_pm_tab(df: pd.DataFrame) -> None:
             f"{k['avg_actual']:.1f}",
             delta=f"{fmt_delta(k['avg_actual'] - k['avg_std'], 1)} vs std",
             delta_color="inverse",
-            help="Average actual minutes per PM task; the delta compares with the average standard time.",
         )
 
     variance_metric(st, scope["extra_mins"].sum())
@@ -1417,7 +1801,8 @@ def render_pm_tab(df: pd.DataFrame) -> None:
         view["next_repair_date"] = view["next_repair_date"].dt.strftime("%Y-%m-%d").fillna("")
         cols = [
             "id", "unit", "sub_unit", "category", "size_spec", "quantity", "repair_type",
-            "technician", "supervisor", "start_time", "end_time", "last_repair_date", "next_repair_date", "days_until", "status", "std_mins", "actual_mins", "extra_mins",
+            "technician", "supervisor", "start_time", "end_time", "last_repair_date",
+            "next_repair_date", "days_until", "status", "std_mins", "actual_mins", "extra_mins",
         ]
         view = view[cols].reset_index(drop=True)
         st.caption("days_until: negative = days overdue")
@@ -1444,7 +1829,6 @@ def render_pm_tab(df: pd.DataFrame) -> None:
 # Tab 3: Excel Import & Lookup
 # ---------------------------------------------------------------------------
 def default_input(box: Any, field: str, key: str) -> Any:
-    """Constant-value input for a database field that has no column in the file."""
     label = f"Default {LABELS[field]}"
     common = {"key": key, "label_visibility": "collapsed"}
     if field == "category":
@@ -1526,10 +1910,6 @@ def render_upload_import(up: pd.DataFrame, sig: str) -> None:
         value=True,
         key=f"skipdup_{sig}",
     )
-    st.caption(
-        "Dates may be real Excel dates or YYYY-MM-DD text; other text dates are read day-first (DD/MM/YYYY). "
-        "Category and Repair Type are matched ignoring upper/lower case."
-    )
 
     mapped = build_mapped(up, mapping, defaults)
     valid, dupes, errors = prepare_import(mapped)
@@ -1585,8 +1965,7 @@ def render_upload_import(up: pd.DataFrame, sig: str) -> None:
 def render_import_tab() -> None:
     st.subheader("Excel / CSV import & lookup")
     if not OPENPYXL_OK:
-        st.warning("`openpyxl` is not installed, so .xlsx files and the template are unavailable. "
-                   "Run `pip install openpyxl` (CSV files still work).")
+        st.warning("`openpyxl` is not installed, so .xlsx files and the template are unavailable.")
 
     top1, top2 = st.columns([1, 3])
     if OPENPYXL_OK:
@@ -1663,16 +2042,12 @@ def render_add_tab() -> None:
         )
 
         c1, c2, _ = st.columns(3)
-        c1.number_input(
-            "Standard Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_std_mins"
-        )
-        c2.number_input(
-            "Actual Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_actual_mins"
-        )
+        c1.number_input("Standard Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_std_mins")
+        c2.number_input("Actual Time (min)", min_value=0.0, step=1.0, format="%.1f", key="add_actual_mins")
 
-        st.text_input("Scheduled due date (YYYY-MM-DD, optional)",key="add_scheduled_due_date")
-        st.text_input("Days early (optional if due date unknown)",key="add_days_early")
-        st.text_area("Early repair reason",key="add_early_repair_note")
+        st.text_input("Scheduled due date (YYYY-MM-DD, optional)", key="add_scheduled_due_date")
+        st.text_input("Days early (optional if due date unknown)", key="add_days_early")
+        st.text_area("Early repair reason", key="add_early_repair_note")
         s = st.session_state
         next_date, status, extra = preview_calc(
             s.get("add_last_repair_date"),
@@ -1684,7 +2059,12 @@ def render_add_tab() -> None:
         p1, p2, p3 = st.columns(3)
         p1.metric("Next Repair Date", next_date.isoformat() if next_date else "—")
         p2.metric("Status", f"{STATUS_ICONS.get(status, '')} {status}")
-        p3.metric("Extra Time (min)", f"{extra:+,.1f}" if extra is not None else "—", delta=f"{extra:+.1f}" if extra else None, delta_color="inverse")
+        p3.metric(
+            "Extra Time (min)",
+            f"{extra:+,.1f}" if extra is not None else "—",
+            delta=f"{extra:+.1f}" if extra else None,
+            delta_color="inverse",
+        )
 
         st.button("💾 Save record", type="primary", on_click=on_save_new)
 
@@ -1693,22 +2073,33 @@ def render_add_tab() -> None:
 # Tab 5: Edit / Delete
 # ---------------------------------------------------------------------------
 def render_edit_tab(df):
-    if df.empty: return
-    rid=st.selectbox("Record to edit",df.id.tolist(),format_func=lambda x: f"{df.loc[df.id==x,'unit'].iloc[0]} · {df.loc[df.id==x,'sub_unit'].iloc[0]} · {x}")
-    rec=get_record(rid)
-    if rec is None: return
-    version=__import__('hashlib').sha256(str(rec).encode()).hexdigest()[:12]
-    with st.form("edit_"+rid+version):
-        payload={f:st.text_input(LABELS[f],value=str(rec.get(f,""))) for f in FIELDS}
-        confirm=st.checkbox("Confirm deletion")
-        save=st.form_submit_button("Save changes")
-        delete=st.form_submit_button("Delete record")
+    if df.empty:
+        return
+    rid = st.selectbox(
+        "Record to edit",
+        df.id.tolist(),
+        format_func=lambda x: f"{df.loc[df.id == x, 'unit'].iloc[0]} · {df.loc[df.id == x, 'sub_unit'].iloc[0]} · {x}",
+    )
+    rec = get_record(rid)
+    if rec is None:
+        return
+    version = hashlib.sha256(str(rec).encode()).hexdigest()[:12]
+    with st.form("edit_" + rid + version):
+        payload = {f: st.text_input(LABELS[f], value=str(rec.get(f, ""))) for f in FIELDS}
+        confirm = st.checkbox("Confirm deletion")
+        save = st.form_submit_button("Save changes")
+        delete = st.form_submit_button("Delete record")
     if save or (delete and confirm):
         try:
-            if change_record(rid,validate_record(coerce_import_row(payload)) if save else {"deleted":"TRUE"},rec):
-                set_flash("success","Record saved" if save else "Record deleted"); st.rerun()
-            else: st.error("Record no longer exists")
-        except Exception as e: st.error(str(e))
+            if change_record(
+                rid, validate_record(coerce_import_row(payload)) if save else {"deleted": "TRUE"}, rec
+            ):
+                set_flash("success", "Record saved" if save else "Record deleted")
+                st.rerun()
+            else:
+                st.error("Record no longer exists")
+        except Exception as e:
+            st.error(str(e))
 
 
 # ---------------------------------------------------------------------------
@@ -1768,10 +2159,6 @@ def render_hotspots(df: pd.DataFrame) -> None:
                     }
                 )
             )
-    st.caption(
-        "Each record counts once, so for accurate failure history log every breakdown as its own record. "
-        "Extra mins = actual − standard (net)."
-    )
 
 
 def render_unit_improvement(df: pd.DataFrame) -> None:
@@ -1798,9 +2185,7 @@ def render_unit_improvement(df: pd.DataFrame) -> None:
     sub = df if unit == "All units" else df[df["unit"] == unit]
     res = compare_periods(sub, days, extra_all)
     ps, pe, cs, ce = res["bounds"]
-    st.caption(
-        f"Current: {cs} → {ce}  ·  Previous: {ps} → {pe}  ·  based on each record's Last Repair Date"
-    )
+    st.caption(f"Current: {cs} → {ce}  ·  Previous: {ps} → {pe}  ·  based on each record's Last Repair Date")
 
     count_imp = improvement_pct(res["prev_count"], res["cur_count"])
     extra_imp = improvement_pct(res["prev_extra"], res["cur_extra"])
@@ -1808,27 +2193,10 @@ def render_unit_improvement(df: pd.DataFrame) -> None:
     extra_diff = res["cur_extra"] - res["prev_extra"]
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric(
-        "Breakdowns (current)", res["cur_count"],
-        delta=f"{fmt_delta(count_diff)} vs previous", delta_color="inverse",
-    )
-    m2.metric(
-        "Breakdown improvement", fmt_pct(count_imp),
-        help="(previous − current) ÷ previous. Positive = fewer breakdowns.",
-    )
-    m3.metric(
-        "Extra downtime (min, current)", f"{res['cur_extra']:,.1f}",
-        delta=f"{fmt_delta(extra_diff, 1)} vs previous", delta_color="inverse",
-    )
-    m4.metric(
-        "Extra downtime improvement", fmt_pct(extra_imp),
-        help="(previous − current) ÷ previous. Positive = less extra time.",
-    )
-
-    if res["prev_count"] == 0:
-        st.info("Insufficient baseline data for breakdown improvement: no breakdowns in the previous window.")
-    if res["prev_extra"] <= 0:
-        st.info("Insufficient baseline data for extra-downtime improvement: previous window has no positive extra minutes.")
+    m1.metric("Breakdowns (current)", res["cur_count"], delta=f"{fmt_delta(count_diff)} vs previous", delta_color="inverse")
+    m2.metric("Breakdown improvement", fmt_pct(count_imp))
+    m3.metric("Extra downtime (min, current)", f"{res['cur_extra']:,.1f}", delta=f"{fmt_delta(extra_diff, 1)} vs previous", delta_color="inverse")
+    m4.metric("Extra downtime improvement", fmt_pct(extra_imp))
 
     def verdict(diff: float, imp: float | None) -> str:
         if imp is None:
@@ -1879,9 +2247,7 @@ def render_technician_section(df: pd.DataFrame) -> None:
     days = 30
     if mode == "period":
         days = int(c1.selectbox("Window (days)", [7, 14, 30, 60, 90], index=2, key="tp_days"))
-    min_tasks = int(
-        c2.number_input("Minimum tasks per window", min_value=1, max_value=20, value=2, step=1, key="tp_min")
-    )
+    min_tasks = int(c2.number_input("Minimum tasks per window", min_value=1, max_value=20, value=2, step=1, key="tp_min"))
 
     summary = tech_summary(df, mode, days, min_tasks)
     if summary.empty:
@@ -1904,11 +2270,6 @@ def render_technician_section(df: pd.DataFrame) -> None:
         }
     )
     show_df(table)
-    st.caption(
-        "Time efficiency % = total standard minutes ÷ total actual minutes (100% = on standard, above 100% = faster). "
-        "Improvement % = relative change in efficiency from the baseline to the recent window "
-        "(positive = faster than before). Small samples are unreliable; check the task counts."
-    )
 
     left, right = st.columns(2)
     with left:
@@ -1930,13 +2291,6 @@ def render_technician_section(df: pd.DataFrame) -> None:
                 ["#9aa5b1", "#1f77b4"],
             )
 
-    st.markdown("**Improvement % by technician**")
-    imp = summary.dropna(subset=["improvement"]).set_index("technician")["improvement"].round(1)
-    if imp.empty:
-        st.info("Insufficient baseline data to calculate improvement for any technician.")
-    else:
-        bar_chart(imp.rename("Improvement %"))
-
 
 def render_analytics_tab(df: pd.DataFrame) -> None:
     st.subheader("Analytics & Improvement")
@@ -1955,155 +2309,290 @@ def render_analytics_tab(df: pd.DataFrame) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Main
+# 7. Main & Extra Charts
 # ---------------------------------------------------------------------------
 def variance_metric(box, value):
-    box.metric('Net extra / saved minutes',f'{value:+,.1f}',delta=f'{value:+.1f} min' if value else None,delta_color='inverse')
+    box.metric("Net extra / saved minutes", f"{value:+,.1f}", delta=f"{value:+.1f} min" if value else None, delta_color="inverse")
 
 
-def curve_wide(data,title):
+def curve_wide(data, title):
     if not data.empty:
-        long=data.reset_index().melt(id_vars=data.index.name or 'index',var_name='Series',value_name='Value')
-        st.plotly_chart(px.line(long,x=data.index.name or 'index',y='Value',color='Series',title=title,line_shape='spline',markers=True),use_container_width=True)
+        long = data.reset_index().melt(id_vars=data.index.name or "index", var_name="Series", value_name="Value")
+        st.plotly_chart(
+            px.line(long, x=data.index.name or "index", y="Value", color="Series", title=title, line_shape="spline", markers=True),
+            use_container_width=True,
+        )
 
 
-def metric_value(g,metric):
-    if metric=='repair count': return len(g)
-    if metric=='efficiency %': return time_efficiency(g)
-    if metric=='improvement %':
+def metric_value(g, metric):
+    if metric == "repair count":
+        return len(g)
+    if metric == "efficiency %":
+        return time_efficiency(g)
+    if metric == "improvement %":
         return None
     return g[metric].sum()
 
 
-def graph_builder(df,key):
-    st.subheader('Custom graph builder')
-    st.caption('Instructions use local keyword matching, not an external AI service. Confirm or adjust the filters and metric.')
-    instruction=st.text_input('Describe the graph',key=key+'instruction')
-    text=instruction.lower()
-    scope=df.copy()
-    for field in ['unit','sub_unit','category','repair_type','technician','supervisor']:
-        options=sorted_unique(scope[field]) if field in scope.columns else []; matches=[v for v in options if v and v.lower() in text]
-        chosen=st.multiselect(LABELS[field],options,default=matches,key=key+field+instruction)
-        if chosen: scope=scope[scope[field].isin(chosen)]
-    dates=scope.last_repair_date.dropna(); end=today_local(); start=dates.min().date() if len(dates) else end-timedelta(days=30)
-    a,b=st.columns(2); start=a.date_input('Start date',start,key=key+'start'); end=b.date_input('End date',max(start,end),key=key+'end')
-    if start>end: st.error('Invalid date range'); return
-    metrics=['actual_mins','std_mins','extra_mins','repair count','efficiency %','improvement %']
-    default='improvement %' if 'improvement' in text else 'extra_mins' if 'extra' in text else 'repair count' if 'count' in text and 'time' not in text else 'actual_mins'
-    selected=st.multiselect('Metrics',metrics,default=[default]+(['repair count'] if 'count' in text and default=='actual_mins' else []),key=key+'metrics'+instruction)
-    chart=st.selectbox('Chart type',['Line / Curve','Bar','Area'],index=1 if 'bar' in text else 2 if 'area' in text else 0,key=key+'chart'+instruction)
-    group=st.selectbox('Compare by',['All','unit','sub_unit','category','technician','supervisor','repair_type'],index=4 if 'technician' in text else 5 if 'supervisor' in text else 0,key=key+'group'+instruction)
-    freq=st.selectbox('Time bucket',['Daily','Weekly','Monthly'],index=1,key=key+'freq')
-    current=in_window(scope,start,end); days=(end-start).days+1
-    if current.empty: st.info('No matching records in selected period.'); return
+def graph_builder(df, key):
+    st.subheader("Custom graph builder")
+    instruction = st.text_input("Describe the graph", key=key + "instruction")
+    text = instruction.lower()
+    scope = df.copy()
+    for field in ["unit", "sub_unit", "category", "repair_type", "technician", "supervisor"]:
+        options = sorted_unique(scope[field]) if field in scope.columns else []
+        matches = [v for v in options if v and v.lower() in text]
+        chosen = st.multiselect(LABELS[field], options, default=matches, key=key + field + instruction)
+        if chosen:
+            scope = scope[scope[field].isin(chosen)]
+    dates = scope.last_repair_date.dropna()
+    end = today_local()
+    start = dates.min().date() if len(dates) else end - timedelta(days=30)
+    a, b = st.columns(2)
+    start = a.date_input("Start date", start, key=key + "start")
+    end = b.date_input("End date", max(start, end), key=key + "end")
+    if start > end:
+        st.error("Invalid date range")
+        return
+    metrics = ["actual_mins", "std_mins", "extra_mins", "repair count", "efficiency %", "improvement %"]
+    default = (
+        "improvement %"
+        if "improvement" in text
+        else "extra_mins"
+        if "extra" in text
+        else "repair count"
+        if "count" in text and "time" not in text
+        else "actual_mins"
+    )
+    selected = st.multiselect(
+        "Metrics",
+        metrics,
+        default=[default] + (["repair count"] if "count" in text and default == "actual_mins" else []),
+        key=key + "metrics" + instruction,
+    )
+    chart = st.selectbox(
+        "Chart type",
+        ["Line / Curve", "Bar", "Area"],
+        index=1 if "bar" in text else 2 if "area" in text else 0,
+        key=key + "chart" + instruction,
+    )
+    group = st.selectbox(
+        "Compare by",
+        ["All", "unit", "sub_unit", "category", "technician", "supervisor", "repair_type"],
+        index=4 if "technician" in text else 5 if "supervisor" in text else 0,
+        key=key + "group" + instruction,
+    )
+    freq = st.selectbox("Time bucket", ["Daily", "Weekly", "Monthly"], index=1, key=key + "freq")
+    current = in_window(scope, start, end)
+    days = (end - start).days + 1
+    if current.empty:
+        st.info("No matching records in selected period.")
+        return
     for metric in selected:
-        records=[]; comparisons=[]
-        groups=[('All',scope)] if group=='All' else list(scope.groupby(group))
-        for name,g in groups:
-            cur=in_window(g,start,end); prev=in_window(g,start-timedelta(days=days),start-timedelta(days=1))
-            m='efficiency %' if metric=='improvement %' else metric
-            pv,cv=metric_value(prev,m),metric_value(cur,m)
-            change=(cv-pv)/abs(pv)*100 if pv is not None and cv is not None and pv!=0 else None
-            comparisons.append({'Series':name,'Previous':pv,'Current':cv,'Change %':change,'Difference':cv-pv if cv is not None and pv is not None else None})
-            last=None
-            for dt,bucket in cur.groupby(pd.Grouper(key='last_repair_date',freq={'Daily':'D','Weekly':'W-MON','Monthly':'MS'}[freq])):
-                val=metric_value(bucket,m)
-                out=(val-last)/last*100 if val is not None and last not in (None,0) else None
-                records.append({'Date':dt,'Series':str(name),'Value':out if metric=='improvement %' else val}); last=val
-        st.markdown('**'+metric+'**'); chartdata=pd.DataFrame(records)
+        records = []
+        comparisons = []
+        groups = [("All", scope)] if group == "All" else list(scope.groupby(group))
+        for name, g in groups:
+            cur = in_window(g, start, end)
+            prev = in_window(g, start - timedelta(days=days), start - timedelta(days=1))
+            m = "efficiency %" if metric == "improvement %" else metric
+            pv, cv = metric_value(prev, m), metric_value(cur, m)
+            change = (cv - pv) / abs(pv) * 100 if pv is not None and cv is not None and pv != 0 else None
+            comparisons.append(
+                {
+                    "Series": name,
+                    "Previous": pv,
+                    "Current": cv,
+                    "Change %": change,
+                    "Difference": cv - pv if cv is not None and pv is not None else None,
+                }
+            )
+            last = None
+            for dt, bucket in cur.groupby(
+                pd.Grouper(key="last_repair_date", freq={"Daily": "D", "Weekly": "W-MON", "Monthly": "MS"}[freq])
+            ):
+                val = metric_value(bucket, m)
+                out = (val - last) / last * 100 if val is not None and last not in (None, 0) else None
+                records.append({"Date": dt, "Series": str(name), "Value": out if metric == "improvement %" else val})
+                last = val
+        st.markdown("**" + metric + "**")
+        chartdata = pd.DataFrame(records)
         if not chartdata.empty:
-            fig=px.bar(chartdata,x='Date',y='Value',color='Series',barmode='group') if chart=='Bar' else px.area(chartdata,x='Date',y='Value',color='Series',line_shape='spline') if chart=='Area' else px.line(chartdata,x='Date',y='Value',color='Series',line_shape='spline',markers=True)
-            st.plotly_chart(fig,use_container_width=True)
+            fig = (
+                px.bar(chartdata, x="Date", y="Value", color="Series", barmode="group")
+                if chart == "Bar"
+                else px.area(chartdata, x="Date", y="Value", color="Series", line_shape="spline")
+                if chart == "Area"
+                else px.line(chartdata, x="Date", y="Value", color="Series", line_shape="spline", markers=True)
+            )
+            st.plotly_chart(fig, use_container_width=True)
             show_df(chartdata)
-        show_df(pd.DataFrame(comparisons)); st.caption('Previous window has equal length. Change uses absolute previous value; zero baseline = unavailable. Improvement curve compares consecutive bucket efficiencies.')
+        show_df(pd.DataFrame(comparisons))
 
 
-def early_repairs(df,key):
-    st.subheader('Early repairs & reason notes')
-    early=df[df.days_early.fillna(0)>0]
-    if early.empty: st.info('No early repairs with a known baseline due date.'); return
-    show_df(to_display(early).style.apply(highlight_rows,axis=1))
-    rid=st.selectbox('Choose early repair',early.id.tolist(),format_func=lambda x: f"{early.loc[early.id==x,'unit'].iloc[0]} · {early.loc[early.id==x,'sub_unit'].iloc[0]} · {x}",key=key+'id')
-    rec=get_record(rid)
-    if rec is None: return
-    version=__import__('hashlib').sha256(str(rec).encode()).hexdigest()[:12]
-    with st.form(key+rid+version):
-        note=st.text_area('Reason / note',rec['early_repair_note'])
-        save=st.form_submit_button('Save reason to Google Sheets')
+def early_repairs(df, key):
+    st.subheader("Early repairs & reason notes")
+    early = df[df.days_early.fillna(0) > 0]
+    if early.empty:
+        st.info("No early repairs with a known baseline due date.")
+        return
+    show_df(to_display(early).style.apply(highlight_rows, axis=1))
+    rid = st.selectbox(
+        "Choose early repair",
+        early.id.tolist(),
+        format_func=lambda x: f"{early.loc[early.id == x, 'unit'].iloc[0]} · {early.loc[early.id == x, 'sub_unit'].iloc[0]} · {x}",
+        key=key + "id",
+    )
+    rec = get_record(rid)
+    if rec is None:
+        return
+    version = hashlib.sha256(str(rec).encode()).hexdigest()[:12]
+    with st.form(key + rid + version):
+        note = st.text_area("Reason / note", rec["early_repair_note"])
+        save = st.form_submit_button("Save reason to Google Sheets")
     if save:
         try:
-            if change_record(rid,{'early_repair_note':note},rec): set_flash('success','Reason saved'); st.rerun()
-            else: st.error('Record no longer exists')
-        except Exception as e: st.error(str(e))
+            if change_record(rid, {"early_repair_note": note}, rec):
+                set_flash("success", "Reason saved")
+                st.rerun()
+            else:
+                st.error("Record no longer exists")
+        except Exception as e:
+            st.error(str(e))
 
 
-def technician_curve(df,key):
-    if df.empty: return
-    data=[]
-    for (tech,dt),g in df.groupby(['technician',pd.Grouper(key='last_repair_date',freq='W-MON')]):
-        data.append({'Technician':tech,'Week':dt,'Efficiency %':time_efficiency(g)})
+def technician_curve(df, key):
+    if df.empty:
+        return
+    data = []
+    for (tech, dt), g in df.groupby(["technician", pd.Grouper(key="last_repair_date", freq="W-MON")]):
+        data.append({"Technician": tech, "Week": dt, "Efficiency %": time_efficiency(g)})
     if data:
-        d=pd.DataFrame(data).sort_values('Week'); d['Improvement %']=d.groupby('Technician')['Efficiency %'].transform(lambda x:x.pct_change(fill_method=None)*100).replace([np.inf,-np.inf],np.nan)
-        for m in ['Efficiency %','Improvement %']:
-            st.plotly_chart(px.line(d,x='Week',y=m,color='Technician',line_shape='spline',markers=True),use_container_width=True,key=key+m)
+        d = pd.DataFrame(data).sort_values("Week")
+        d["Improvement %"] = (
+            d.groupby("Technician")["Efficiency %"]
+            .transform(lambda x: x.pct_change(fill_method=None) * 100)
+            .replace([np.inf, -np.inf], np.nan)
+        )
+        for m in ["Efficiency %", "Improvement %"]:
+            st.plotly_chart(
+                px.line(d, x="Week", y=m, color="Technician", line_shape="spline", markers=True),
+                use_container_width=True,
+                key=key + m,
+            )
         show_df(d)
 
 
 def full_pm(df):
     render_pm_tab(df)
-    scope=pm_scope(df,st.session_state.get('pm_extra',[]))
-    comparison=df.copy()
-    for field,k in [('unit','pm_unit'),('category','pm_cat')]:
-        val=st.session_state.get(k,'All')
-        if val!='All': scope=scope[scope[field]==val]; comparison=comparison[comparison[field]==val]
+    scope = pm_scope(df, st.session_state.get("pm_extra", []))
+    comparison = df.copy()
+    for field, k in [("unit", "pm_unit"), ("category", "pm_cat")]:
+        val = st.session_state.get(k, "All")
+        if val != "All":
+            scope = scope[scope[field] == val]
+            comparison = comparison[comparison[field] == val]
     if not scope.empty:
-        st.subheader('PM duration and variance trends')
-        trend=scope.groupby(pd.Grouper(key='last_repair_date',freq='W-MON'))[['std_mins','actual_mins','extra_mins']].mean(); curve_wide(trend,'Weekly average minutes'); st.bar_chart(trend)
-        for field in ['unit','category']:
-            comp=comparison[comparison.repair_type.isin(['Breakdown','PM']+st.session_state.get('pm_extra',[]))].copy(); comp['Work']=np.where(comp.repair_type=='Breakdown','Breakdown','PM')
-            st.bar_chart(comp.groupby([field,'Work']).size().unstack(fill_value=0))
-        st.subheader('PM technician performance'); show_df(tech_summary(scope).style.apply(highlight_rows,axis=1)); technician_curve(scope,'pmtech')
-    graph_builder(scope,'pmgraph'); early_repairs(scope,'pmearly')
+        st.subheader("PM duration and variance trends")
+        trend = scope.groupby(pd.Grouper(key="last_repair_date", freq="W-MON"))[["std_mins", "actual_mins", "extra_mins"]].mean()
+        curve_wide(trend, "Weekly average minutes")
+        st.bar_chart(trend)
+        for field in ["unit", "category"]:
+            comp = comparison[comparison.repair_type.isin(["Breakdown", "PM"] + st.session_state.get("pm_extra", []))].copy()
+            comp["Work"] = np.where(comp.repair_type == "Breakdown", "Breakdown", "PM")
+            st.bar_chart(comp.groupby([field, "Work"]).size().unstack(fill_value=0))
+        st.subheader("PM technician performance")
+        show_df(tech_summary(scope).style.apply(highlight_rows, axis=1))
+        technician_curve(scope, "pmtech")
+    graph_builder(scope, "pmgraph")
+    early_repairs(scope, "pmearly")
 
 
 def main():
-    st.set_page_config(page_title='Plant Maintenance Tracker V3',page_icon='🛠️',layout='wide')
-    users = st.secrets.get('users', {})
-    fallback_pw = st.secrets.get('APP_PASSWORD', '')
+    st.set_page_config(page_title="Plant Maintenance & Utility Tracker V3", page_icon="🛠️", layout="wide")
+    users = st.secrets.get("users", {})
+    fallback_pw = st.secrets.get("APP_PASSWORD", "")
 
-    if (users or fallback_pw) and not st.session_state.get('authenticated'):
+    if (users or fallback_pw) and not st.session_state.get("authenticated"):
         render_login_portal(users, fallback_pw)
         return
 
-    st.title('🛠️ Plant Maintenance Tracker | V3 Cloud')
-    current_user = st.session_state.get('current_user', 'admin')
-    user_role = st.session_state.get('user_role', 'admin')
+    current_user = st.session_state.get("current_user", "admin")
+    user_role = st.session_state.get("user_role", "admin")
+
+    st.title("🛠️ Plant Maintenance & Utility Portal | V3 Cloud")
 
     with st.sidebar:
-        st.header('Google Sheets database')
+        st.header("Cloud Database")
         if users or fallback_pw:
-            st.caption(f'Signed in: {current_user} ({user_role})')
-        if st.button('Refresh Data'): raw_data.clear(); st.rerun()
-        st.caption('Cache: 30 seconds on rerun · Sri Lanka time')
-        if (users or fallback_pw) and st.button('Sign out'): st.session_state.clear(); st.rerun()
-    try: df=load_data()
-    except Exception as e: st.error(f'Google Sheets connection/read failed: {type(e).__name__}. Check secrets, worksheet and sharing.'); return
-    init_add_form(); render_flash()
-    st.sidebar.caption(f'{len(df)} active records')
-    tabs=st.tabs(['🔍 Main Dashboard & Search','🛡️ PM Dashboard','📈 Analytics & Improvement','🎨 Custom Graph Builder','⚡ Early Repairs','✏️ Manage Data & Excel Import'])
-    with tabs[0]: render_search_tab(df)
-    with tabs[1]: full_pm(df)
-    with tabs[2]: render_analytics_tab(df); technician_curve(df,'alltech')
-    with tabs[3]: graph_builder(df,'allgraph')
-    with tabs[4]: early_repairs(df,'allearly')
+            st.caption(f"Signed in: **{current_user}** (`{user_role}`)")
+        if st.button("🔄 Refresh All Data"):
+            raw_data.clear()
+            load_utility_data.clear()
+            st.rerun()
+        st.caption("Sri Lanka Time (Asia/Colombo)")
+        if (users or fallback_pw) and st.button("🚪 Sign out"):
+            st.session_state.clear()
+            st.rerun()
+
+    # Load Maintenance Data only if user is not strictly utility-only
+    df = pd.DataFrame()
+    if user_role != "utility":
+        try:
+            df = load_data()
+        except Exception as e:
+            st.error(f"Maintenance Google Sheets connection failed: {type(e).__name__}. Check secrets & sharing.")
+            return
+
+    # Always show the Latest Reading Time banner at the very top
+    render_top_reading_banner(df if user_role != "utility" else None)
+    render_flash()
+
+    # Role-based UI routing
+    if user_role == "utility":
+        # Flowrate / Utility Operators only see Utility Readings (Add, View History, Export)
+        render_utility_tab(current_user, user_role)
+        return
+
+    # Admin & Supervisors see Maintenance Tabs + Utility Readings Tab
+    st.sidebar.caption(f"{len(df)} active maintenance records")
+    tabs = st.tabs(
+        [
+            "💧 Utility & Flowrate",
+            "🔍 Main Dashboard & Search",
+            "🛡️ PM Dashboard",
+            "📈 Analytics & Improvement",
+            "🎨 Custom Graph Builder",
+            "⚡ Early Repairs",
+            "✏️ Manage Data & Excel Import",
+        ]
+    )
+    with tabs[0]:
+        render_utility_tab(current_user, user_role)
+    with tabs[1]:
+        render_search_tab(df)
+    with tabs[2]:
+        full_pm(df)
+    with tabs[3]:
+        render_analytics_tab(df)
+        technician_curve(df, "alltech")
+    with tabs[4]:
+        graph_builder(df, "allgraph")
     with tabs[5]:
-        if user_role == 'admin':
-            a,b,c=st.tabs(['Add record','Edit / Delete','Excel / CSV import'])
-            with a: render_add_tab()
-            with b: render_edit_tab(df)
-            with c: render_import_tab()
+        early_repairs(df, "allearly")
+    with tabs[6]:
+        if user_role == "admin":
+            a, b, c = st.tabs(["Add record", "Edit / Delete", "Excel / CSV import"])
+            with a:
+                render_add_tab()
+            with b:
+                render_edit_tab(df)
+            with c:
+                render_import_tab()
         else:
-            st.info('You can add new records here. Edit / Delete and Excel Import are for Admin users.')
+            st.info("You can add new records here. Edit / Delete and Excel Import are for Admin users.")
             render_add_tab()
 
-if __name__=='__main__': main()
+
+if __name__ == "__main__":
+    main()
