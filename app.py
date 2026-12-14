@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import hmac
 import io
 import json
@@ -31,20 +30,8 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # 1. Config & constants
 # ---------------------------------------------------------------------------
-def now_local() -> datetime:
-    return datetime.now(ZoneInfo("Asia/Colombo"))
-
-
-def today_local() -> date:
-    return now_local().date()
-
-
-CATEGORIES = ["Bearing", "Motor", "Pulley", "Belt", "Sprocket", "Chain"]
-REPAIR_TYPES = ["PM", "Breakdown", "Replacement", "Greasing", "Alignment"]
-PM_EXTRA_TYPES = ["Greasing", "Alignment"]
-STATUSES = ["Overdue", "Due Soon", "OK", "Unknown"]
-
-PRODUCTION_LINES = ["Line 1", "Line 2", "Line 3", "Line 4"]
+APP_NAME = "Lalan Rubbers · Maintenance & Utility Portal"
+FLOWRATE_LINES = ["Line 1", "Line 2", "Line 3", "Line 4"]
 GLOVE_TYPES = ["Nitrile", "Examination", "Surgical", "Heavy Duty", "Other"]
 FLOWRATE_TANKS = [
     "Acid Rinse",
@@ -62,15 +49,25 @@ FLOWRATE_TANKS = [
     "CHL Rinse 2",
     "CHL Rinse 3",
 ]
-
-DEFAULT_GLOVE_TANK_SPECS: dict[str, dict[str, float]] = {
-    glove: {tank: 0.0 for tank in FLOWRATE_TANKS}
-    for glove in GLOVE_TYPES
+DEFAULT_GLOVE_SPECS: dict[str, dict[str, float]] = {
+    g: {t: 0.0 for t in FLOWRATE_TANKS} for g in GLOVE_TYPES
 }
+TOL_MIN = -2.0
+TOL_MAX = 2.0
 
-FLOWRATE_TOLERANCE_MIN = -2.0
-FLOWRATE_TOLERANCE_MAX = 2.0
-CORRECTIVE_ACTIONS = ["Accept", "Adjust"]
+
+def now_local() -> datetime:
+    return datetime.now(ZoneInfo("Asia/Colombo"))
+
+
+def today_local() -> date:
+    return now_local().date()
+
+
+CATEGORIES = ["Bearing", "Motor", "Pulley", "Belt", "Sprocket", "Chain"]
+REPAIR_TYPES = ["PM", "Breakdown", "Replacement", "Greasing", "Alignment"]
+PM_EXTRA_TYPES = ["Greasing", "Alignment"]
+STATUSES = ["Overdue", "Due Soon", "OK", "Unknown"]
 
 DUE_SOON_DAYS = 7
 MAX_INTERVAL_DAYS = 36500
@@ -545,14 +542,14 @@ def load_utility_data() -> pd.DataFrame:
         or ("Flowrate" if "flow" in str(r.get("utility_type", "")).lower() else "Utility"),
         axis=1,
     )
-    df["production_line"] = df.apply(
-        lambda r: r["meta"].get("production_line") or r.get("meter_point", ""),
+    df["line_name"] = df.apply(
+        lambda r: r["meta"].get("line_name") or r.get("meter_point", ""),
         axis=1,
     )
     df["glove_type"] = df["meta"].map(lambda m: m.get("glove_type", ""))
     df["remark"] = df["meta"].map(lambda m: m.get("remark", ""))
     df["tank_rows"] = df["meta"].map(lambda m: m.get("tank_rows", []))
-    df["glove_spec_config"] = df["meta"].map(lambda m: m.get("glove_spec_config", {}))
+    df["glove_specs"] = df["meta"].map(lambda m: m.get("glove_specs", {}))
     df["dt_sort"] = pd.to_datetime(
         df["reading_date"].astype(str) + " " + df["reading_time"].astype(str),
         errors="coerce",
@@ -1202,7 +1199,7 @@ def build_template_bytes() -> bytes:
 
 
 # ---------------------------------------------------------------------------
-# 6. UI helpers, Login Styling & Top Reading Banner
+# 6. UI helpers, Lalan Rubbers Login & Top Reading Banner
 # ---------------------------------------------------------------------------
 def show_df(data: Any) -> None:
     try:
@@ -1236,134 +1233,78 @@ def format_errors(exc: ValidationError) -> str:
     return "Please fix the following:\n\n" + "\n".join(f"- {e}" for e in exc.errors)
 
 
-def _find_logo_data_uri() -> str:
-    candidates = [
-        Path("R.jpg"),
-        Path("assets/R.jpg"),
-        Path("lalan_logo.png"),
-        Path("assets/lalan_logo.png"),
-        Path("lalan_logo.jpg"),
-        Path("assets/lalan_logo.jpg"),
-    ]
-    secret_path = st.secrets.get("LOGIN_LOGO_PATH", "")
-    if secret_path:
-        candidates.insert(0, Path(str(secret_path)))
-    for p in candidates:
+def _logo_uri() -> str:
+    for p in [Path("R.jpg"), Path("assets/R.jpg"), Path("lalan_logo.png"), Path("lalan_logo.jpg")]:
         if p.exists() and p.is_file():
-            ext = p.suffix.lower().lstrip(".")
-            mime = "image/png" if ext == "png" else "image/webp" if ext == "webp" else "image/jpeg"
-            encoded = base64.b64encode(p.read_bytes()).decode("utf-8")
-            return f"data:{mime};base64,{encoded}"
+            mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+            return f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode('utf-8')}"
     return ""
 
 
-def render_login_portal(users: Any, fallback_pw: str) -> None:
-    logo_uri = _find_logo_data_uri()
+def render_login_screen(users: Any, fallback_pw: str) -> None:
+    logo = _logo_uri()
     st.markdown(
         """
         <style>
         .stApp {
-            background:
-                radial-gradient(circle at 15% 18%, rgba(34, 197, 94, 0.16), transparent 42%),
-                radial-gradient(circle at 85% 22%, rgba(2, 132, 199, 0.22), transparent 45%),
-                linear-gradient(145deg, #07111f 0%, #0d1f33 52%, #081320 100%);
-            min-height: 100vh;
+            background: linear-gradient(135deg, #061322 0%, #0d253f 55%, #081829 100%);
         }
-        .login-brand-card {
+        .lalan-login-box {
+            max-width: 520px;
+            margin: 2rem auto 1rem auto;
+            padding: 1.6rem 1.8rem 1.2rem 1.8rem;
+            border-radius: 16px;
+            background: rgba(11, 27, 46, 0.92);
+            border: 1px solid rgba(74, 222, 128, 0.35);
+            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
             text-align: center;
-            margin-top: 1.5rem;
-            margin-bottom: 1.1rem;
-            padding: 1.5rem 1.6rem 1.25rem 1.6rem;
-            border-radius: 18px;
-            background: rgba(12, 26, 44, 0.86);
-            border: 1px solid rgba(125, 211, 252, 0.24);
-            box-shadow: 0 18px 40px rgba(0, 0, 0, 0.44);
-            backdrop-filter: blur(10px);
         }
-        .login-logo-frame {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            background: #f2f8e8;
-            padding: 10px 16px;
-            border-radius: 14px;
-            border: 2px solid rgba(34, 197, 94, 0.48);
-            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32);
-            margin-bottom: 0.9rem;
-        }
-        .login-logo-img {
-            height: 68px;
-            width: auto;
-            max-width: 250px;
-            object-fit: cover;
-            object-position: left center;
-            border-radius: 6px;
-            display: block;
-        }
-        .login-company {
-            font-size: 0.85rem;
-            font-weight: 700;
-            letter-spacing: 0.14em;
-            text-transform: uppercase;
+        .lalan-badge {
             color: #4ade80;
+            font-size: 0.8rem;
+            font-weight: 700;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
             margin-bottom: 0.35rem;
         }
-        .login-title {
-            font-size: 1.9rem;
-            font-weight: 800;
+        .lalan-app-name {
             color: #f8fafc;
-            line-height: 1.2;
+            font-size: 1.65rem;
+            font-weight: 800;
             margin: 0;
         }
-        .login-subtitle {
-            font-size: 0.92rem;
-            color: #bae6fd;
-            margin-top: 0.45rem;
-        }
-        div[data-testid="stForm"] {
-            background: rgba(12, 26, 44, 0.9);
-            border: 1px solid rgba(125, 211, 252, 0.22);
-            border-radius: 18px;
-            padding: 1.4rem 1.6rem;
-            box-shadow: 0 20px 45px rgba(0, 0, 0, 0.48);
-            backdrop-filter: blur(10px);
-        }
-        div[data-testid="stForm"] label,
-        div[data-testid="stForm"] p,
-        div[data-testid="stForm"] h4 {
-            color: #e2e8f0 !important;
+        .lalan-sub {
+            color: #cbd5e1;
+            font-size: 0.9rem;
+            margin-top: 0.35rem;
         }
         </style>
         """,
         unsafe_allow_html=True,
     )
-
     logo_html = (
-        f'<div class="login-logo-frame"><img class="login-logo-img" src="{logo_uri}" alt="Lalan Rubbers Logo"/></div>'
-        if logo_uri
-        else '<div class="login-company" style="color:#38bdf8;">LALAN RUBBERS (PVT) LTD</div>'
+        f'<div style="background:#f2f8e8;display:inline-block;padding:8px 14px;border-radius:10px;margin-bottom:0.75rem;">'
+        f'<img src="{logo}" style="height:56px;object-fit:contain;display:block;"/></div>'
+        if logo
+        else ""
     )
-
-    _, center, _ = st.columns([1, 1.35, 1])
-    with center:
+    _, mid, _ = st.columns([1, 1.3, 1])
+    with mid:
         st.markdown(
             f"""
-            <div class="login-brand-card">
+            <div class="lalan-login-box">
                 {logo_html}
-                <div class="login-company">Lalan Rubbers · Katunayake · Maintenance</div>
-                <h1 class="login-title">Plant Maintenance &amp; Utility Portal</h1>
-                <div class="login-subtitle">Maintenance, Preventive Maintenance (PM) &amp; Utility Flowrate</div>
+                <div class="lalan-badge">Lalan Rubbers · Maintenance</div>
+                <h1 class="lalan-app-name">{APP_NAME}</h1>
+                <div class="lalan-sub">Sign in to access Maintenance, PM &amp; Utility</div>
             </div>
             """,
             unsafe_allow_html=True,
         )
-
         with st.form("login"):
-            st.markdown("#### Portal Sign In")
-            username = st.text_input("User ID (e.g. admin / flowrate)").strip().lower()
+            username = st.text_input("User ID").strip().lower()
             entered = st.text_input("Password", type="password")
             login = st.form_submit_button("Sign in", use_container_width=True)
-
         if login:
             if users and username in users:
                 expected_pw = str(users[username].get("password", ""))
@@ -1380,7 +1321,7 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
                 st.session_state.user_role = "admin"
                 st.rerun()
             else:
-                st.error("Invalid User ID or Password")
+                st.error("Invalid credentials")
 
 
 def render_top_reading_banner(maint_df: pd.DataFrame | None = None) -> None:
@@ -1401,7 +1342,7 @@ def render_top_reading_banner(maint_df: pd.DataFrame | None = None) -> None:
                 who = lf.get("operator") or "—"
                 d_str = lf.get("reading_date") or ""
                 t_str = lf.get("reading_time") or ""
-                pline = lf.get("production_line") or ""
+                pline = lf.get("line_name") or ""
                 tot_c = lf.get("flowrate_value")
                 flow_who_when = f"{who} · {d_str} @ {t_str}"
                 flow_detail = (
@@ -1542,169 +1483,106 @@ def sorted_unique(series: pd.Series) -> list[str]:
     return sorted(series.dropna().astype(str).unique().tolist(), key=str.lower)
 
 # ---------------------------------------------------------------------------
-# 7. Utility Section (Direct Flowrate Entry + Glove Spec Matrix + Tolerance)
+# 7. Utility Section (Flowrate + Glove Specs + Tolerance + Summary/Charts)
 # ---------------------------------------------------------------------------
-def _get_latest_glove_specs(u_df: pd.DataFrame) -> dict[str, dict[str, float]]:
-    specs: dict[str, dict[str, float]] = {
-        g: {t: float(DEFAULT_GLOVE_TANK_SPECS.get(g, {}).get(t, 0.0)) for t in FLOWRATE_TANKS}
-        for g in GLOVE_TYPES
-    }
-    if not u_df.empty and "glove_spec_config" in u_df.columns:
-        cfg_rows = u_df[u_df["glove_spec_config"].map(lambda c: isinstance(c, dict) and len(c) > 0)]
-        if not cfg_rows.empty:
-            saved_cfg = cfg_rows.iloc[0]["glove_spec_config"]
-            for g, tank_map in saved_cfg.items():
-                if isinstance(tank_map, dict):
+def _load_glove_specs(u_df: pd.DataFrame) -> dict[str, dict[str, float]]:
+    specs = {g: dict(DEFAULT_GLOVE_SPECS[g]) for g in GLOVE_TYPES}
+    if not u_df.empty and "glove_specs" in u_df.columns:
+        rows = u_df[u_df["glove_specs"].map(lambda x: isinstance(x, dict) and len(x) > 0)]
+        if not rows.empty:
+            saved = rows.iloc[0]["glove_specs"]
+            for g, t_map in saved.items():
+                if isinstance(t_map, dict):
                     specs.setdefault(str(g), {t: 0.0 for t in FLOWRATE_TANKS})
                     for t in FLOWRATE_TANKS:
-                        if t in tank_map:
+                        if t in t_map:
                             try:
-                                specs[str(g)][t] = float(tank_map[t] or 0.0)
+                                specs[str(g)][t] = float(t_map[t] or 0.0)
                             except (TypeError, ValueError):
                                 pass
     return specs
 
 
-def _save_glove_specs_to_sheet(
-    specs_map: dict[str, dict[str, float]],
-    operator: str,
-) -> None:
-    total_spec = sum(
-        float(v)
-        for t_map in specs_map.values()
-        if isinstance(t_map, dict)
-        for v in t_map.values()
-    )
+def _save_glove_specs(specs: dict[str, dict[str, float]], operator: str) -> None:
+    tot = sum(float(v) for m in specs.values() if isinstance(m, dict) for v in m.values())
     insert_utility_entry(
         sub_module="FlowrateSpec",
         reading_date=today_local().isoformat(),
         reading_time=now_local().strftime("%H:%M"),
-        meter_point="Glove Spec Config",
+        meter_point="Glove Spec Table",
         utility_type="Flowrate Spec Update",
-        reading_value=round(total_spec, 2),
-        flowrate_value=round(total_spec, 2),
+        reading_value=round(tot, 2),
+        flowrate_value=round(tot, 2),
         unit="L/min",
         operator=operator or "admin",
-        meta_payload={
-            "production_line": "All Lines",
-            "glove_type": "Spec Config",
-            "glove_spec_config": specs_map,
-            "remark": "Updated flowrate specification per glove type",
-        },
+        meta_payload={"glove_specs": specs, "remark": "Glove flowrate spec saved"},
     )
 
 
-def _evaluate_flowrate_row(spec_val: float, actual_val: float) -> dict[str, Any]:
-    diff = round(actual_val - spec_val, 2)
-    if spec_val > 0:
-        pct_diff = round((diff / spec_val) * 100.0, 1)
-    elif actual_val == 0:
-        pct_diff = 0.0
+def _calc_diff_and_status(spec_v: float, actual_v: float) -> tuple[float, float, bool, str]:
+    diff = round(actual_v - spec_v, 2)
+    if spec_v > 0:
+        pct = round((diff / spec_v) * 100.0, 1)
     else:
-        pct_diff = 100.0
-
-    within_tol = FLOWRATE_TOLERANCE_MIN <= diff <= FLOWRATE_TOLERANCE_MAX
-    status_label = "OK (Within -2 to +2)" if within_tol else "ACTION REQUIRED"
-    return {
-        "diff": diff,
-        "pct_diff": pct_diff,
-        "within_tol": within_tol,
-        "status": status_label,
-    }
+        pct = 0.0 if actual_v == 0 else 100.0
+    ok = TOL_MIN <= diff <= TOL_MAX
+    label = "OK (-2 to +2)" if ok else "ACTION REQUIRED"
+    return diff, pct, ok, label
 
 
-def _style_flowrate_eval_table(df_eval: pd.DataFrame) -> Any:
-    def _row_style(row: pd.Series) -> list[str]:
-        diff_val = row.get("Difference (L/min)", 0.0)
+def _style_tolerance_table(df_tbl: pd.DataFrame) -> Any:
+    def _row_fn(row: pd.Series) -> list[str]:
         try:
-            d_num = float(diff_val)
+            d = float(row.get("Difference", 0.0))
         except (TypeError, ValueError):
-            d_num = 0.0
-        out_of_tol = not (FLOWRATE_TOLERANCE_MIN <= d_num <= FLOWRATE_TOLERANCE_MAX)
-        row_bg = (
-            "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
-            if out_of_tol
-            else "background-color: #dcfce7; color: #166534;"
+            d = 0.0
+        bad = not (TOL_MIN <= d <= TOL_MAX)
+        css = (
+            "background-color: #fee2e2; color: #991b1b; font-weight: 700;"
+            if bad
+            else "background-color: #dcfce7; color: #166534; font-weight: 600;"
         )
-        return [row_bg if col in ("Difference (L/min)", "% Difference", "Status") else "" for col in row.index]
+        return [css if col in ("Difference", "% Difference", "Status") else "" for col in row.index]
 
-    return df_eval.style.apply(_row_style, axis=1)
-
-
-def _default_direct_flowrate_table(glove_type: str, specs_map: dict[str, dict[str, float]]) -> pd.DataFrame:
-    t_specs = specs_map.get(glove_type, {})
-    return pd.DataFrame(
-        [
-            {
-                "Tank": t,
-                "Spec (L/min)": float(t_specs.get(t, 0.0)),
-                "Actual Flowrate (L/min)": 0.0,
-            }
-            for t in FLOWRATE_TANKS
-        ]
-    )
+    return df_tbl.style.apply(_row_fn, axis=1)
 
 
 def _render_flowrate_subtab(u_df: pd.DataFrame, current_user: str, user_role: str) -> None:
     flow_df = u_df[u_df["sub_module"] == "Flowrate"].copy() if not u_df.empty else pd.DataFrame()
-    specs_map = _get_latest_glove_specs(u_df)
+    specs = _load_glove_specs(u_df)
 
-    if not flow_df.empty:
-        lf = flow_df.iloc[0]
-        who = lf.get("operator") or "—"
-        when = f"{lf.get('reading_date', '')} {lf.get('reading_time', '')}".strip()
-        pline = lf.get("production_line") or "—"
-        gtype = lf.get("glove_type") or "—"
-        last_tot = float(lf["flowrate_value"]) if pd.notna(lf["flowrate_value"]) else 0.0
-    else:
-        who, when, pline, gtype, last_tot = "—", "No records yet", "—", "—", 0.0
-
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Last Checked By", who)
-    s2.metric("Last Checked Date & Time", when)
-    s3.metric("Last Line / Glove", f"{pline} · {gtype}" if pline != "—" else "—")
-    s4.metric("Last Total Flowrate", f"{last_tot:,.2f} L/min")
-
-    st.markdown("---")
-    mode = st.radio(
-        "Flowrate Section",
+    sub_view = st.radio(
+        "Flowrate Mode",
         [
-            "➕ Direct Flowrate Entry (Line 1–4)",
-            "🎯 Glove Spec & Tolerance Setup (-2 to +2)",
-            "📊 Summary Dashboard, History & Charts",
+            "➕ Enter Flowrate (Line 1–4)",
+            "🎯 Glove Spec Setup (Update Once)",
+            "📊 Summary Dashboard, Spec Table & Charts",
         ],
         horizontal=True,
-        key="flow_section_radio",
+        key="fr_sub_radio",
     )
 
-    if mode == "➕ Direct Flowrate Entry (Line 1–4)":
+    # --- 1. Direct Flowrate Entry for Line 1, 2, 3, 4 ---
+    if sub_view == "➕ Enter Flowrate (Line 1–4)":
         st.markdown("### ➕ Enter Flowrate (Line 1, 2, 3, 4)")
-        st.caption(
-            "Select Line 1–4 & Glove Type, enter actual tank flowrates directly, and submit. "
-            "Spec comparison (-2 to +2) and % difference are calculated automatically."
+        st.caption("Select Line 1–4 & Glove Type, enter actual flowrates for tanks, and submit.")
+
+        c1, c2, c3, c4, c5 = st.columns(5)
+        line_sel = c1.selectbox("Line", FLOWRATE_LINES, key="fr_line_sel")
+        glove_sel = c2.selectbox("Glove Type", GLOVE_TYPES, key="fr_glove_sel")
+        r_date = c3.date_input("Date", value=today_local(), min_value=MIN_DATE, max_value=MAX_DATE, key="fr_date_in")
+        r_time = c4.time_input("Time", value=now_local().time(), key="fr_time_in")
+        by_who = c5.text_input("Checked By", value=current_user, key="fr_by_in")
+
+        reset_n = st.session_state.get("fr_entry_reset", 0)
+        init_rows = pd.DataFrame(
+            [{"Tank": t, "Actual Flowrate (L/min)": 0.0} for t in FLOWRATE_TANKS]
         )
-
-        h1, h2, h3, h4, h5 = st.columns(5)
-        prod_line = h1.selectbox("Production Line *", PRODUCTION_LINES, key="fr_dir_line")
-        glove_type = h2.selectbox("Glove Type *", GLOVE_TYPES, key="fr_dir_glove")
-        chk_date = h3.date_input("Date *", value=today_local(), min_value=MIN_DATE, max_value=MAX_DATE, key="fr_dir_date")
-        chk_time = h4.time_input("Time *", value=now_local().time(), key="fr_dir_time")
-        checked_by = h5.text_input("Checked By *", value=current_user, key="fr_dir_by")
-
-        reset_cnt = st.session_state.get("fr_dir_reset", 0)
-        draft_key = f"fr_dir_draft_{glove_type}_{reset_cnt}"
-        if draft_key not in st.session_state:
-            st.session_state[draft_key] = _default_direct_flowrate_table(glove_type, specs_map)
-
-        current_draft = st.session_state[draft_key].copy()
-        t_specs = specs_map.get(glove_type, {})
-        current_draft["Spec (L/min)"] = current_draft["Tank"].map(lambda t: float(t_specs.get(t, 0.0)))
-
-        edited_simple = st.data_editor(
-            current_draft[["Tank", "Actual Flowrate (L/min)"]],
+        edited = st.data_editor(
+            init_rows,
             hide_index=True,
             use_container_width=True,
-            key=f"fr_dir_editor_{glove_type}_{reset_cnt}",
+            key=f"fr_actual_editor_{glove_sel}_{reset_n}",
             column_config={
                 "Tank": st.column_config.TextColumn("Tank", disabled=True),
                 "Actual Flowrate (L/min)": st.column_config.NumberColumn(
@@ -1713,337 +1591,264 @@ def _render_flowrate_subtab(u_df: pd.DataFrame, current_user: str, user_role: st
             },
         )
 
-        eval_rows: list[dict[str, Any]] = []
-        action_needed_count = 0
-        ok_count = 0
+        # Separate table comparing Glove Spec vs Actual, Difference (-2 to +2) & % Difference
+        comp_rows = []
         total_actual = 0.0
         total_spec = 0.0
-
-        for _, r_in in edited_simple.iterrows():
-            t_name = str(r_in["Tank"])
-            act_v = float(pd.to_numeric(r_in["Actual Flowrate (L/min)"], errors="coerce") or 0.0)
-            spec_v = float(t_specs.get(t_name, 0.0))
-            ev = _evaluate_flowrate_row(spec_v, act_v)
+        ok_cnt = 0
+        act_cnt = 0
+        for _, r in edited.iterrows():
+            t_name = str(r["Tank"])
+            act_v = float(pd.to_numeric(r["Actual Flowrate (L/min)"], errors="coerce") or 0.0)
+            spec_v = float(specs.get(glove_sel, {}).get(t_name, 0.0))
+            diff, pct, ok, st_txt = _calc_diff_and_status(spec_v, act_v)
             total_actual += act_v
             total_spec += spec_v
-            if ev["within_tol"]:
-                ok_count += 1
+            if ok:
+                ok_cnt += 1
             else:
-                action_needed_count += 1
-            eval_rows.append(
+                act_cnt += 1
+            comp_rows.append(
                 {
+                    "Glove Type": glove_sel,
+                    "Line": line_sel,
                     "Tank": t_name,
-                    "Glove Type": glove_type,
                     "Spec (L/min)": round(spec_v, 2),
-                    "Actual Flowrate (L/min)": round(act_v, 2),
-                    "Difference (L/min)": ev["diff"],
-                    "% Difference": ev["pct_diff"],
-                    "Status": ev["status"],
+                    "Actual (L/min)": round(act_v, 2),
+                    "Difference": diff,
+                    "% Difference": pct,
+                    "Status": st_txt,
                 }
             )
 
-        eval_df = pd.DataFrame(eval_rows)
+        comp_df = pd.DataFrame(comp_rows)
+        st.markdown("#### 📋 Glove Spec vs Actual Comparison Table (-2 to +2 Green | Outside Red)")
+        st.dataframe(_style_tolerance_table(comp_df), hide_index=True, use_container_width=True)
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Total Actual Flowrate", f"{total_actual:,.2f} L/min")
-        m2.metric("Total Spec Flowrate", f"{total_spec:,.2f} L/min")
-        m3.metric("OK (-2 to +2) Tanks", f"🟢 {ok_count}")
-        m4.metric("Action Required Tanks", f"🔴 {action_needed_count}")
-
-        st.markdown("#### Spec vs Actual Comparison (Green: -2 to +2 | Red: Action Required)")
-        st.dataframe(_style_flowrate_eval_table(eval_df), hide_index=True, use_container_width=True)
-
-        if st.button("💾 Submit Flowrate", type="primary", key="fr_dir_submit"):
-            if not checked_by.strip():
+        if st.button("💾 Submit Flowrate", type="primary", key="fr_submit_btn"):
+            if not by_who.strip():
                 st.error("Checked By is required.")
             else:
-                tank_payload = [
+                tank_save = [
                     {
-                        "Tank": er["Tank"],
-                        "Specification (L/min)": er["Spec (L/min)"],
-                        "Current Flow Rate (L/min)": er["Actual Flowrate (L/min)"],
-                        "Corrective Action (Accept / Adjust)": (
-                            "Adjust"
-                            if not _evaluate_flowrate_row(er["Spec (L/min)"], er["Actual Flowrate (L/min)"])["within_tol"]
-                            else "Accept"
-                        ),
-                        "Flow Rate After Corrective Action (L/min)": er["Actual Flowrate (L/min)"],
-                        "Difference (L/min)": er["Difference (L/min)"],
-                        "% Difference": er["% Difference"],
-                        "Within Tolerance": _evaluate_flowrate_row(er["Spec (L/min)"], er["Actual Flowrate (L/min)"])["within_tol"],
+                        "Tank": cr["Tank"],
+                        "Specification (L/min)": cr["Spec (L/min)"],
+                        "Current Flow Rate (L/min)": cr["Actual (L/min)"],
+                        "Difference": cr["Difference"],
+                        "% Difference": cr["% Difference"],
+                        "Status": cr["Status"],
                     }
-                    for er in eval_rows
+                    for cr in comp_rows
                 ]
                 try:
                     insert_utility_entry(
                         sub_module="Flowrate",
-                        reading_date=chk_date.isoformat(),
-                        reading_time=chk_time.strftime("%H:%M"),
-                        meter_point=f"{prod_line} — {glove_type}",
-                        utility_type="Water Flowrate",
+                        reading_date=r_date.isoformat(),
+                        reading_time=r_time.strftime("%H:%M"),
+                        meter_point=f"{line_sel} · {glove_sel}",
+                        utility_type="Flowrate",
                         reading_value=round(total_spec, 2),
                         flowrate_value=round(total_actual, 2),
                         unit="L/min",
-                        operator=checked_by.strip(),
+                        operator=by_who.strip(),
                         meta_payload={
-                            "production_line": prod_line,
-                            "glove_type": glove_type,
-                            "action_required_count": action_needed_count,
-                            "ok_count": ok_count,
-                            "tank_rows": tank_payload,
+                            "line_name": line_sel,
+                            "glove_type": glove_sel,
+                            "ok_count": ok_cnt,
+                            "action_count": act_cnt,
+                            "tank_rows": tank_save,
                         },
                     )
                 except Exception as exc:
-                    st.error(f"Could not save flowrate reading: {exc}")
+                    st.error(f"Could not save flowrate: {exc}")
                 else:
-                    st.session_state["fr_dir_reset"] = reset_cnt + 1
-                    set_flash("success", f"Flowrate submitted for {prod_line} ({glove_type}).")
+                    st.session_state["fr_entry_reset"] = reset_n + 1
+                    set_flash("success", f"Flowrate submitted for {line_sel} ({glove_sel}).")
                     st.rerun()
         return
 
-    if mode == "🎯 Glove Spec & Tolerance Setup (-2 to +2)":
-        st.markdown("### 🎯 Flowrate Specification by Glove Type")
-        st.caption(
-            f"Update specification flowrate (L/min) per Glove Type once in the system. "
-            f"Tolerance band is **{FLOWRATE_TOLERANCE_MIN:+.0f} to {FLOWRATE_TOLERANCE_MAX:+.0f} L/min** (Green = OK, Red = Take Action)."
-        )
+    # --- 2. Update Glove Spec Once in System ---
+    if sub_view == "🎯 Glove Spec Setup (Update Once)":
+        st.markdown("### 🎯 Glove Spec Setup (Update Once)")
+        st.caption("Set the required flowrate specification (L/min) per Glove Type once in the system.")
 
-        sel_spec_glove = st.selectbox("Select Glove Type to Configure Spec", GLOVE_TYPES, key="fr_spec_glove_sel")
-        spec_tbl_df = pd.DataFrame(
+        g_cfg = st.selectbox("Select Glove Type", GLOVE_TYPES, key="fr_spec_glove_cfg")
+        spec_edit_df = pd.DataFrame(
             [
                 {
+                    "Glove Type": g_cfg,
                     "Tank": t,
-                    "Glove Type": sel_spec_glove,
-                    "Specification (L/min)": float(specs_map.get(sel_spec_glove, {}).get(t, 0.0)),
+                    "Spec Flowrate (L/min)": float(specs.get(g_cfg, {}).get(t, 0.0)),
                 }
                 for t in FLOWRATE_TANKS
             ]
         )
-
-        edited_spec_df = st.data_editor(
-            spec_tbl_df,
+        edited_spec = st.data_editor(
+            spec_edit_df,
             hide_index=True,
             use_container_width=True,
-            key=f"fr_spec_editor_{sel_spec_glove}",
+            key=f"fr_spec_editor_{g_cfg}",
             column_config={
-                "Tank": st.column_config.TextColumn("Tank", disabled=True),
                 "Glove Type": st.column_config.TextColumn("Glove Type", disabled=True),
-                "Specification (L/min)": st.column_config.NumberColumn(
-                    "Specification (L/min)", min_value=0.0, step=0.5, format="%.2f"
+                "Tank": st.column_config.TextColumn("Tank", disabled=True),
+                "Spec Flowrate (L/min)": st.column_config.NumberColumn(
+                    "Spec Flowrate (L/min)", min_value=0.0, step=0.5, format="%.2f"
                 ),
             },
         )
-
-        c_sp1, _ = st.columns([1, 3])
-        if c_sp1.button("💾 Save Spec for Glove Type", type="primary", key="fr_save_spec_btn"):
-            updated_map = {
-                g: {t: float(specs_map.get(g, {}).get(t, 0.0)) for t in FLOWRATE_TANKS}
-                for g in GLOVE_TYPES
-            }
-            updated_map[sel_spec_glove] = {
-                str(r["Tank"]): float(pd.to_numeric(r["Specification (L/min)"], errors="coerce") or 0.0)
-                for _, r in edited_spec_df.iterrows()
+        if st.button("💾 Save Spec", type="primary", key="fr_save_spec_btn"):
+            new_specs = {g: dict(specs.get(g, {t: 0.0 for t in FLOWRATE_TANKS})) for g in GLOVE_TYPES}
+            new_specs[g_cfg] = {
+                str(r["Tank"]): float(pd.to_numeric(r["Spec Flowrate (L/min)"], errors="coerce") or 0.0)
+                for _, r in edited_spec.iterrows()
             }
             try:
-                _save_glove_specs_to_sheet(updated_map, current_user)
+                _save_glove_specs(new_specs, current_user)
             except Exception as exc:
-                st.error(f"Could not save Glove Spec configuration: {exc}")
+                st.error(f"Could not save spec: {exc}")
             else:
-                set_flash("success", f"Saved Flowrate Spec for {sel_spec_glove}.")
+                set_flash("success", f"Flowrate spec updated for {g_cfg}.")
                 st.rerun()
 
-        st.markdown("#### All Glove Types Specification Summary Table")
-        matrix_rows = []
+        st.markdown("#### Glove-wise Spec Reference Table")
+        ref_rows = []
         for t in FLOWRATE_TANKS:
-            row_d: dict[str, Any] = {"Tank": t}
+            row_item: dict[str, Any] = {"Tank": t}
             for g in GLOVE_TYPES:
-                row_d[f"{g} Spec (L/min)"] = round(float(specs_map.get(g, {}).get(t, 0.0)), 2)
-            matrix_rows.append(row_d)
-        show_df(pd.DataFrame(matrix_rows))
+                row_item[f"{g} Spec"] = round(float(specs.get(g, {}).get(t, 0.0)), 2)
+            ref_rows.append(row_item)
+        show_df(pd.DataFrame(ref_rows))
         return
 
+    # --- 3. Summary Dashboard, Separate Glove Comparison Table & Charts ---
     if flow_df.empty:
-        st.info("No flowrate submissions yet. Switch to **➕ Direct Flowrate Entry (Line 1–4)** to submit readings.")
+        st.info("No flowrate entries yet.")
         return
 
-    st.markdown("### 🔎 Filter Flowrate Data")
-    f1, f2, f3, f4 = st.columns(4)
-    sel_line = f1.selectbox("Production Line", ["All"] + PRODUCTION_LINES, key="fr_f_line")
-    sel_glove = f2.selectbox("Glove Type", ["All"] + GLOVE_TYPES, key="fr_f_glove")
-    sel_by = f3.selectbox("Checked By", ["All"] + sorted_unique(flow_df["operator"]), key="fr_f_by")
-    use_dt = f4.checkbox("Filter by Date Range", value=False, key="fr_f_use_dt")
+    f1, f2, f3 = st.columns(3)
+    f_line = f1.selectbox("Line", ["All"] + FLOWRATE_LINES, key="fr_dash_line")
+    f_glove = f2.selectbox("Glove Type", ["All"] + GLOVE_TYPES, key="fr_dash_glove")
+    f_by = f3.selectbox("Checked By", ["All"] + sorted_unique(flow_df["operator"]), key="fr_dash_by")
 
-    filt = flow_df.copy()
-    if sel_line != "All":
-        filt = filt[filt["production_line"] == sel_line]
-    if sel_glove != "All":
-        filt = filt[filt["glove_type"] == sel_glove]
-    if sel_by != "All":
-        filt = filt[filt["operator"] == sel_by]
-    if use_dt:
-        d1, d2 = st.columns(2)
-        ds = d1.date_input("From Date", value=today_local() - timedelta(days=14), key="fr_d_from")
-        de = d2.date_input("To Date", value=today_local(), key="fr_d_to")
-        if ds <= de:
-            filt = filt[(filt["reading_date"] >= ds.isoformat()) & (filt["reading_date"] <= de.isoformat())]
-        else:
-            st.error("From Date must be on or before To Date.")
+    view_df = flow_df.copy()
+    if f_line != "All":
+        view_df = view_df[view_df["line_name"] == f_line]
+    if f_glove != "All":
+        view_df = view_df[view_df["glove_type"] == f_glove]
+    if f_by != "All":
+        view_df = view_df[view_df["operator"] == f_by]
 
-    if filt.empty:
-        st.warning("No flowrate readings match the selected filters.")
+    if view_df.empty:
+        st.warning("No matching flowrate records.")
         return
 
-    expanded_rows: list[dict[str, Any]] = []
-    for _, r in filt.iterrows():
+    detail_rows = []
+    for _, r in view_df.iterrows():
         g_name = str(r.get("glove_type") or "")
-        t_list = r.get("tank_rows") or []
-        if t_list:
-            for tr in t_list:
-                t_name = str(tr.get("Tank", ""))
-                spec_v = float(tr.get("Specification (L/min)", specs_map.get(g_name, {}).get(t_name, 0.0)) or 0.0)
-                act_v = float(tr.get("Current Flow Rate (L/min)", 0.0) or 0.0)
-                ev = _evaluate_flowrate_row(spec_v, act_v)
-                expanded_rows.append(
-                    {
-                        "id": r["id"],
-                        "Date": r["reading_date"],
-                        "Time": r["reading_time"],
-                        "dt_sort": r["dt_sort"],
-                        "Production Line": r["production_line"],
-                        "Glove Type": g_name,
-                        "Checked By": r["operator"],
-                        "Tank": t_name,
-                        "Spec (L/min)": round(spec_v, 2),
-                        "Actual Flowrate (L/min)": round(act_v, 2),
-                        "Difference (L/min)": ev["diff"],
-                        "% Difference": ev["pct_diff"],
-                        "Status": ev["status"],
-                        "Within Tolerance": ev["within_tol"],
-                        "Total Flowrate (L/min)": float(r["flowrate_value"] or 0.0),
-                    }
-                )
+        for tr in r.get("tank_rows") or []:
+            t_name = str(tr.get("Tank", ""))
+            sp_v = float(tr.get("Specification (L/min)", specs.get(g_name, {}).get(t_name, 0.0)) or 0.0)
+            ac_v = float(tr.get("Current Flow Rate (L/min)", 0.0) or 0.0)
+            diff, pct, ok, st_lbl = _calc_diff_and_status(sp_v, ac_v)
+            detail_rows.append(
+                {
+                    "Date": r["reading_date"],
+                    "Time": r["reading_time"],
+                    "dt_sort": r["dt_sort"],
+                    "Line": r["line_name"],
+                    "Glove Type": g_name,
+                    "Tank": t_name,
+                    "Spec (L/min)": round(sp_v, 2),
+                    "Actual (L/min)": round(ac_v, 2),
+                    "Difference": diff,
+                    "% Difference": pct,
+                    "Status": st_lbl,
+                    "OK": ok,
+                    "Checked By": r["operator"],
+                }
+            )
 
-    exp_df = pd.DataFrame(expanded_rows)
-    if exp_df.empty:
-        st.info("No tank-level details found for these entries.")
+    det_df = pd.DataFrame(detail_rows)
+    if det_df.empty:
+        st.info("No tank details available.")
         return
 
-    total_checks = len(filt)
-    total_tank_pts = len(exp_df)
-    ok_pts = int(exp_df["Within Tolerance"].sum())
-    act_pts = total_tank_pts - ok_pts
-    avg_abs_pct = float(exp_df["% Difference"].abs().mean())
+    ok_total = int(det_df["OK"].sum())
+    act_total = int(len(det_df) - ok_total)
+    avg_pct = float(det_df["% Difference"].mean())
 
-    k1, k2, k3, k4, k5 = st.columns(5)
-    k1.metric("Submissions", total_checks)
-    k2.metric("Avg Total Flowrate", f"{float(filt['flowrate_value'].mean()):,.2f} L/min")
-    k3.metric("Within Spec (-2 to +2)", f"🟢 {ok_pts}")
-    k4.metric("Action Required", f"🔴 {act_pts}")
-    k5.metric("Avg |% Diff|", f"{avg_abs_pct:.1f}%")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Total Entries", len(view_df))
+    k2.metric("OK (-2 to +2)", f"🟢 {ok_total}")
+    k3.metric("Action Required", f"🔴 {act_total}")
+    k4.metric("Avg % Difference", f"{avg_pct:+.1f}%")
 
-    st.markdown("### 📋 Spec vs Actual Evaluation Table (Green: OK | Red: Action Required)")
-    status_filter = st.selectbox(
-        "Show Status",
-        ["All", "OK (Within -2 to +2)", "ACTION REQUIRED"],
-        key="fr_status_filter",
-    )
-    eval_view = exp_df if status_filter == "All" else exp_df[exp_df["Status"] == status_filter]
-    eval_cols = [
+    st.markdown("### 📋 Glove-wise Spec, Actual, Difference & % Difference Table")
+    tbl_cols = [
         "Date",
         "Time",
-        "Production Line",
+        "Line",
         "Glove Type",
         "Tank",
         "Spec (L/min)",
-        "Actual Flowrate (L/min)",
-        "Difference (L/min)",
+        "Actual (L/min)",
+        "Difference",
         "% Difference",
         "Status",
         "Checked By",
     ]
-    if not eval_view.empty:
-        st.dataframe(
-            _style_flowrate_eval_table(eval_view[eval_cols].reset_index(drop=True)),
-            hide_index=True,
-            use_container_width=True,
-        )
-    else:
-        st.info("No rows in this status filter.")
+    st.dataframe(_style_tolerance_table(det_df[tbl_cols].reset_index(drop=True)), hide_index=True, use_container_width=True)
 
-    st.download_button(
-        "⬇️ Export Flowrate Evaluation & Summary (CSV)",
-        data=eval_view[eval_cols].to_csv(index=False).encode("utf-8-sig"),
-        file_name=f"flowrate_summary_{today_local():%Y%m%d}.csv",
-        mime="text/csv",
-    )
-
-    st.markdown("### 📈 Flowrate Dashboard Charts")
-    ch1, ch2 = st.columns(2)
-    with ch1:
-        tank_comp = (
-            exp_df.groupby("Tank", as_index=False)[["Spec (L/min)", "Actual Flowrate (L/min)"]]
+    st.markdown("### 📈 Summary Charts")
+    c_left, c_right = st.columns(2)
+    with c_left:
+        g_comp = (
+            det_df.groupby(["Glove Type", "Tank"], as_index=False)[["Spec (L/min)", "Actual (L/min)"]]
             .mean()
-            .melt(id_vars="Tank", var_name="Metric", value_name="Flowrate (L/min)")
+            .melt(id_vars=["Glove Type", "Tank"], var_name="Type", value_name="Flowrate (L/min)")
         )
         st.plotly_chart(
-            px.bar(
-                tank_comp,
-                x="Tank",
-                y="Flowrate (L/min)",
-                color="Metric",
-                barmode="group",
-                title="Avg Spec vs Actual Flowrate by Tank (L/min)",
-            ),
+            px.bar(g_comp, x="Tank", y="Flowrate (L/min)", color="Type", barmode="group", title="Spec vs Actual by Tank"),
             use_container_width=True,
         )
-    with ch2:
-        pct_by_line = exp_df.groupby(["Production Line", "Glove Type"], as_index=False)["% Difference"].mean()
+    with c_right:
+        pct_chart = det_df.groupby(["Line", "Glove Type"], as_index=False)["% Difference"].mean()
         st.plotly_chart(
-            px.bar(
-                pct_by_line,
-                x="Production Line",
-                y="% Difference",
-                color="Glove Type",
-                barmode="group",
-                title="Average % Difference by Line & Glove Type",
-            ),
+            px.bar(pct_chart, x="Line", y="% Difference", color="Glove Type", barmode="group", title="% Difference by Line & Glove"),
             use_container_width=True,
         )
 
-    c_curve = exp_df.dropna(subset=["dt_sort"]).sort_values("dt_sort")
+    c_curve = det_df.dropna(subset=["dt_sort"]).sort_values("dt_sort")
     if not c_curve.empty:
-        sel_tank_curve = st.selectbox("Select Tank for Trend Curve", ["All Tanks"] + FLOWRATE_TANKS, key="fr_curve_tank")
-        curve_src = c_curve if sel_tank_curve == "All Tanks" else c_curve[c_curve["Tank"] == sel_tank_curve]
         st.plotly_chart(
             px.line(
-                curve_src,
+                c_curve,
                 x="dt_sort",
-                y="Actual Flowrate (L/min)",
-                color="Production Line",
+                y="Actual (L/min)",
+                color="Line",
                 line_shape="spline",
                 markers=True,
-                labels={"dt_sort": "Date & Time"},
-                title=f"Actual Flowrate Trend Curve ({sel_tank_curve})",
+                title="Actual Flowrate Trend",
             ),
             use_container_width=True,
         )
 
     if user_role == "admin" and not flow_df.empty:
-        with st.expander("🗑️ Admin: Delete a Flowrate Submission"):
+        with st.expander("🗑️ Admin: Delete Flowrate Entry"):
             del_id = st.selectbox(
-                "Select submission to delete",
+                "Select entry",
                 flow_df["id"].tolist(),
                 format_func=lambda x: (
                     f"{flow_df.loc[flow_df['id'] == x, 'reading_date'].iloc[0]} "
                     f"{flow_df.loc[flow_df['id'] == x, 'reading_time'].iloc[0]} · "
-                    f"{flow_df.loc[flow_df['id'] == x, 'production_line'].iloc[0]} · "
-                    f"By {flow_df.loc[flow_df['id'] == x, 'operator'].iloc[0]} ({x})"
+                    f"{flow_df.loc[flow_df['id'] == x, 'line_name'].iloc[0]} · "
+                    f"{flow_df.loc[flow_df['id'] == x, 'operator'].iloc[0]}"
                 ),
-                key="fr_del_sel",
+                key="fr_del_id",
             )
-            if st.button("Confirm Delete Submission", key="fr_del_btn"):
+            if st.button("Delete Entry", key="fr_del_btn"):
                 if delete_utility_reading(del_id):
-                    set_flash("success", "Flowrate submission deleted.")
+                    set_flash("success", "Flowrate entry deleted.")
                     st.rerun()
 
 
@@ -2767,20 +2572,17 @@ def render_analytics_tab(df: pd.DataFrame) -> None:
 
 
 def render_maintenance_main_section(df: pd.DataFrame) -> None:
-    st.header("🛠️ Maintenance & Preventive Maintenance (PM)")
+    st.header("🛠️ Maintenance")
     m_tabs = st.tabs([
         "🔍 Search & Records",
-        "🛡️ Preventive Maintenance (PM)",
         "📈 Analytics",
         "📝 Manage Data & Import",
     ])
     with m_tabs[0]:
         render_search_tab(df)
     with m_tabs[1]:
-        render_pm_tab(df)
-    with m_tabs[2]:
         render_analytics_tab(df)
-    with m_tabs[3]:
+    with m_tabs[2]:
         render_manage_tab(df)
 
 
@@ -2789,7 +2591,7 @@ def render_maintenance_main_section(df: pd.DataFrame) -> None:
 # ---------------------------------------------------------------------------
 def main() -> None:
     st.set_page_config(
-        page_title="Lalan Rubbers · Maintenance & Utility Portal",
+        page_title=APP_NAME,
         page_icon="🛠️",
         layout="wide",
     )
@@ -2798,7 +2600,7 @@ def main() -> None:
     fallback_pw = str(st.secrets.get("APP_PASSWORD", ""))
 
     if not st.session_state.get("authenticated"):
-        render_login_portal(users, fallback_pw)
+        render_login_screen(users, fallback_pw)
         return
 
     current_user = st.session_state.get("current_user", "admin")
@@ -2810,10 +2612,10 @@ def main() -> None:
         st.error(f"Could not load Maintenance Google Sheet: {exc}")
         maint_df = pd.DataFrame(columns=DISPLAY_COLUMNS)
 
-    top_bar_l, top_bar_r = st.columns([6, 1])
-    with top_bar_l:
-        st.markdown(f"**Lalan Rubbers (Pvt) Ltd · Katunayake** | Signed in as: **`{current_user}`** (`{user_role}`)")
-    with top_bar_r:
+    top_l, top_r = st.columns([6, 1])
+    with top_l:
+        st.markdown(f"**{APP_NAME}** · Signed in as: **`{current_user}`** (`{user_role}`)")
+    with top_r:
         if st.button("🚪 Sign out", key="sign_out_btn", use_container_width=True):
             st.session_state.authenticated = False
             st.session_state.pop("current_user", None)
@@ -2823,25 +2625,24 @@ def main() -> None:
     render_top_reading_banner(maint_df)
     render_flash()
 
-    main_section = st.radio(
-        "Main Navigation",
+    main_btn = st.radio(
+        "Main Section",
         [
-            "⚡ Utility (Flowrate · Chiller · Heater · Compressor)",
-            "🛡️ Preventive Maintenance (PM)",
-            "🛠️ Maintenance & Records",
+            "⚡ Utility",
+            "🛡️ PM",
+            "🛠️ Maintenance",
             "📥 Manage & Import",
         ],
         horizontal=True,
-        key="main_nav_section",
+        key="main_section_btn",
     )
-
     st.markdown("---")
 
-    if main_section.startswith("⚡ Utility"):
+    if main_btn == "⚡ Utility":
         render_utility_main_section(current_user, user_role)
-    elif main_section.startswith("🛡️ Preventive Maintenance"):
+    elif main_btn == "🛡️ PM":
         render_pm_tab(maint_df)
-    elif main_section.startswith("🛠️ Maintenance"):
+    elif main_btn == "🛠️ Maintenance":
         render_maintenance_main_section(maint_df)
     else:
         render_manage_tab(maint_df)
