@@ -1,17 +1,16 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import io
 import json
 import math
 import re
 import threading
 import uuid
-import hmac
-from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import gspread
@@ -367,7 +366,18 @@ def flowrate_connection():
 
 
 STORE = ["id"] + FIELDS + ["deleted"]
-FLOWRATE_STORE = ["id", "entry_type", "reading_date", "reading_time", "line_name", "glove_type", "checked_by", "payload_json", "recorded_at", "deleted"]
+FLOWRATE_STORE = [
+    "id",
+    "entry_type",
+    "reading_date",
+    "reading_time",
+    "line_name",
+    "glove_type",
+    "checked_by",
+    "payload_json",
+    "recorded_at",
+    "deleted",
+]
 
 
 def snapshot():
@@ -1344,6 +1354,13 @@ def _find_logo_data_uri() -> str:
     return ""
 
 
+def _resolve_role(raw_role: Any) -> str:
+    r = str(raw_role or "admin").strip().lower()
+    if r in ("flowrate", "flowrate_reader", "reader", "utility"):
+        return "flowrate"
+    return "admin"
+
+
 def render_login_portal(users: Any, fallback_pw: str) -> None:
     logo_uri = _find_logo_data_uri()
 
@@ -1440,7 +1457,7 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
                 {logo_html}
                 <div class="login-company">{APP_NAME}</div>
                 <h1 class="login-title">Plant Maintenance Tracker</h1>
-                <div class="login-subtitle">Lalan Rubbers · Maintenance Portal</div>
+                <div class="login-subtitle">Lalan Rubbers · Maintenance & Flowrate Portal</div>
             </div>
             """,
             unsafe_allow_html=True,
@@ -1448,31 +1465,37 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
 
         with st.form("login"):
             st.markdown("#### Portal Sign In")
-            username = st.text_input("User ID (optional if using legacy password)").strip().lower()
+            username = st.text_input("User ID").strip().lower()
             entered = st.text_input("Password", type="password")
             login = st.form_submit_button("Sign in", use_container_width=True)
 
         if login:
-            if users and username in users:
-                expected_pw = str(users[username].get("password", ""))
+            matched_role: str | None = None
+            matched_user = username or "admin"
+
+            if isinstance(users, dict) and username in users:
+                user_cfg = users[username]
+                expected_pw = str(user_cfg.get("password", "")) if isinstance(user_cfg, dict) else str(user_cfg)
                 if expected_pw and hmac.compare_digest(entered, expected_pw):
-                    st.session_state.authenticated = True
-                    st.session_state.current_user = username
-                    st.session_state.user_role = str(users[username].get("role", "user")).lower()
-                    st.rerun()
-                else:
-                    st.error("Incorrect password")
+                    matched_role = _resolve_role(
+                        user_cfg.get("role", "admin") if isinstance(user_cfg, dict) else "admin"
+                    )
+                    matched_user = username
             elif fallback_pw and hmac.compare_digest(entered, fallback_pw) and username in ("", "admin"):
+                matched_role = "admin"
+                matched_user = "admin"
+
+            if matched_role:
                 st.session_state.authenticated = True
-                st.session_state.current_user = "admin"
-                st.session_state.user_role = "admin"
+                st.session_state.current_user = matched_user
+                st.session_state.user_role = matched_role
                 st.rerun()
             else:
                 st.error("Invalid User ID or Password")
 
 
 # ---------------------------------------------------------------------------
-# Utility & Flowrate Section (Single Table for Lines 1-4, Glove Spec per Line, -2..+2, Summary & Charts)
+# Utility & Flowrate Section
 # ---------------------------------------------------------------------------
 def _get_saved_glove_specs(fr_df: pd.DataFrame) -> dict[str, dict[str, float]]:
     specs: dict[str, dict[str, float]] = {
@@ -1503,7 +1526,7 @@ def _eval_flowrate_row(spec_v: float, actual_v: float) -> tuple[float, float, bo
         pct = round((diff / spec_v) * 100.0, 1)
     else:
         pct = 0.0 if actual_v == 0 else 100.0
-    is_ok = (TOL_MIN <= diff <= TOL_MAX)
+    is_ok = TOL_MIN <= diff <= TOL_MAX
     status_lbl = "OK (-2 to +2)" if is_ok else "Action Required"
     return diff, pct, is_ok, status_lbl
 
@@ -1525,8 +1548,66 @@ def _style_flowrate_comp(df_comp: pd.DataFrame) -> Any:
     return df_comp.style.apply(_row_style, axis=1)
 
 
+def _expand_readings_df(sub_r: pd.DataFrame, specs: dict[str, dict[str, float]]) -> pd.DataFrame:
+    expanded_rows = []
+    for _, rec in sub_r.iterrows():
+        g_name = str(rec.get("glove_type") or "")
+        l_name = str(rec.get("line_name") or "")
+        rows_list = rec["parsed"].get("rows", [])
+        if not rows_list:
+            for t_name in FLOWRATE_TANKS:
+                sp_v = float(specs.get(g_name, {}).get(t_name, 0.0))
+                diff, pct, is_ok, st_lbl = _eval_flowrate_row(sp_v, 0.0)
+                expanded_rows.append(
+                    {
+                        "Submission ID": rec["id"],
+                        "Date": rec["reading_date"],
+                        "Time": rec["reading_time"],
+                        "dt_sort": rec["dt_sort"],
+                        "Line": l_name,
+                        "Glove Type": g_name,
+                        "Tank": t_name,
+                        "Spec (L/min)": round(sp_v, 2),
+                        "Actual (L/min)": 0.0,
+                        "Difference": diff,
+                        "% Difference": pct,
+                        "Status": st_lbl,
+                        "_ok": is_ok,
+                        "Checked By": rec["checked_by"],
+                        "Recorded At": rec["recorded_at"],
+                    }
+                )
+            continue
+
+        for item in rows_list:
+            t_name = str(item.get("Tank", ""))
+            sp_v = float(item.get("Spec", specs.get(g_name, {}).get(t_name, 0.0)) or 0.0)
+            ac_v = float(item.get("Actual", 0.0) or 0.0)
+            diff, pct, is_ok, st_lbl = _eval_flowrate_row(sp_v, ac_v)
+            expanded_rows.append(
+                {
+                    "Submission ID": rec["id"],
+                    "Date": rec["reading_date"],
+                    "Time": rec["reading_time"],
+                    "dt_sort": rec["dt_sort"],
+                    "Line": l_name,
+                    "Glove Type": g_name,
+                    "Tank": t_name,
+                    "Spec (L/min)": round(sp_v, 2),
+                    "Actual (L/min)": round(ac_v, 2),
+                    "Difference": diff,
+                    "% Difference": pct,
+                    "Status": st_lbl,
+                    "_ok": is_ok,
+                    "Checked By": rec["checked_by"],
+                    "Recorded At": rec["recorded_at"],
+                }
+            )
+    return pd.DataFrame(expanded_rows)
+
+
 def render_utility_section(current_user: str) -> None:
-    st.subheader("Utility & Line Flowrate")
+    st.subheader("⚡ Utility & Line Flowrate")
     try:
         fr_df = load_flowrate_logs()
     except Exception as exc:
@@ -1536,24 +1617,35 @@ def render_utility_section(current_user: str) -> None:
     specs = _get_saved_glove_specs(fr_df)
 
     sub = st.radio(
-        "Flowrate Section",
+        "Flowrate Workspace",
         [
-            "➕ Enter Flowrate (All Lines Table)",
-            "🎯 Glove Spec Setup (Update Once)",
-            "📊 Summary Dashboard & Charts",
+            "➕ Enter Flowrate",
+            "📊 Analysis & Charts",
+            "🕒 Previously Submitted",
+            "🎯 Glove Spec Setup",
         ],
         horizontal=True,
         key="util_sub_nav",
     )
 
-    # --- 1. Common Date, Time, Checked By + Single Table with Tank on Left & Line 1-4 + Glove Type per Line ---
-    if sub == "➕ Enter Flowrate (All Lines Table)":
+    # --- 1. Enter Flowrate ---
+    if sub == "➕ Enter Flowrate":
         c1, c2, c3 = st.columns(3)
         r_date = c1.date_input("Date", value=today_local(), min_value=MIN_DATE, max_value=MAX_DATE, key="fr_d")
         r_time = c2.time_input("Time", value=now_local().time(), key="fr_t")
         checked_by = c3.text_input("Checked By", value=current_user, key="fr_by")
 
+        st.markdown("#### Glove Type Running on Each Line")
         reset_idx = st.session_state.get("fr_reset_idx", 0)
+        g_cols = st.columns(4)
+        line_gloves: dict[str, str] = {}
+        for idx_l, l_name in enumerate(FLOWRATE_LINES):
+            line_gloves[l_name] = g_cols[idx_l].selectbox(
+                f"{l_name} Glove Type",
+                GLOVE_TYPES,
+                key=f"fr_glove_{l_name}_{reset_idx}",
+            )
+
         st.markdown("#### Flowrate Entry Table (Tank on Left · Lines 1–4 Side-by-Side)")
         entry_df = pd.DataFrame(
             [
@@ -1581,17 +1673,6 @@ def render_utility_section(current_user: str) -> None:
             },
         )
 
-        st.markdown("#### Glove Type Running on Each Line")
-        g_cols = st.columns(4)
-        line_gloves: dict[str, str] = {}
-        for idx_l, l_name in enumerate(FLOWRATE_LINES):
-            line_gloves[l_name] = g_cols[idx_l].selectbox(
-                f"{l_name} Glove Type",
-                GLOVE_TYPES,
-                key=f"fr_glove_{l_name}_{reset_idx}",
-            )
-
-        # Comparison table for all lines & tanks using each line's selected glove spec
         comp_list = []
         for _, r in edited_matrix.iterrows():
             t_name = str(r["Tank"])
@@ -1613,14 +1694,6 @@ def render_utility_section(current_user: str) -> None:
                         "_ok": is_ok,
                     }
                 )
-
-        comp_df = pd.DataFrame(comp_list)
-        st.markdown("#### Spec vs Actual Comparison (-2 to +2 Green | Outside Red)")
-        st.dataframe(
-            _style_flowrate_comp(comp_df.drop(columns=["_ok"])),
-            hide_index=True,
-            use_container_width=True,
-        )
 
         if st.button("💾 Submit Flowrate", type="primary", key="fr_submit_btn"):
             if not checked_by.strip():
@@ -1659,189 +1732,265 @@ def render_utility_section(current_user: str) -> None:
                     st.error(f"Could not save flowrate: {exc}")
                 else:
                     st.session_state["fr_reset_idx"] = reset_idx + 1
+                    load_flowrate_logs.clear()
                     set_flash("success", "Flowrate submitted for Lines 1–4.")
                     st.rerun()
+
+        comp_df = pd.DataFrame(comp_list)
+        with st.expander("📋 Live Spec vs Actual Preview (-2 to +2 Green | Outside Red)", expanded=False):
+            st.dataframe(
+                _style_flowrate_comp(comp_df.drop(columns=["_ok"])),
+                hide_index=True,
+                use_container_width=True,
+            )
         return
 
-    # --- 2. System eka athulin Glove Type walata Spec ekaparak update kirima ---
-    if sub == "🎯 Glove Spec Setup (Update Once)":
-        g_target = st.selectbox("Glove Type", GLOVE_TYPES, key="fr_spec_glove_target")
-        spec_tbl = pd.DataFrame(
-            [
-                {
-                    "Glove Type": g_target,
-                    "Tank": t,
-                    "Spec Flowrate (L/min)": float(specs.get(g_target, {}).get(t, 0.0)),
-                }
-                for t in FLOWRATE_TANKS
-            ]
+    # --- 2. Analysis & Charts + Export ---
+    if sub == "📊 Analysis & Charts":
+        readings_df = fr_df[fr_df["entry_type"] == "READING"].copy() if not fr_df.empty else pd.DataFrame()
+        if readings_df.empty:
+            st.info("No flowrate entries submitted yet.")
+            return
+
+        f1, f2, f3 = st.columns(3)
+        f_line = f1.selectbox("Line", ["All"] + FLOWRATE_LINES, key="fr_ana_line")
+        f_glove = f2.selectbox("Glove Type", ["All"] + GLOVE_TYPES, key="fr_ana_glove")
+        f_who = f3.selectbox("Checked By", ["All"] + sorted_unique(readings_df["checked_by"]), key="fr_ana_who")
+
+        sub_r = readings_df.copy()
+        if f_line != "All":
+            sub_r = sub_r[sub_r["line_name"] == f_line]
+        if f_glove != "All":
+            sub_r = sub_r[sub_r["glove_type"] == f_glove]
+        if f_who != "All":
+            sub_r = sub_r[sub_r["checked_by"] == f_who]
+
+        if sub_r.empty:
+            st.warning("No matching flowrate records.")
+            return
+
+        exp_df = _expand_readings_df(sub_r, specs)
+        if exp_df.empty:
+            st.info("No tank rows found.")
+            return
+
+        ok_n = int(exp_df["_ok"].sum())
+        act_n = int(len(exp_df) - ok_n)
+        avg_pct = float(exp_df["% Difference"].mean())
+
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Submissions", len(sub_r))
+        k2.metric("OK (-2 to +2)", f"🟢 {ok_n}")
+        k3.metric("Action Required", f"🔴 {act_n}")
+        k4.metric("Avg % Difference", f"{avg_pct:+.1f}%")
+
+        show_cols = [
+            "Date",
+            "Time",
+            "Line",
+            "Glove Type",
+            "Tank",
+            "Spec (L/min)",
+            "Actual (L/min)",
+            "Difference",
+            "% Difference",
+            "Status",
+            "Checked By",
+        ]
+        export_view = exp_df[show_cols].reset_index(drop=True)
+
+        st.download_button(
+            "⬇️ Export Flowrate Analysis (CSV)",
+            data=export_view.to_csv(index=False).encode("utf-8"),
+            file_name=f"flowrate_analysis_{today_local():%Y%m%d}.csv",
+            mime="text/csv",
+            key="fr_export_ana_btn",
         )
-        edited_spec = st.data_editor(
-            spec_tbl,
+
+        st.markdown("#### Spec vs Actual Analysis Table")
+        st.dataframe(
+            _style_flowrate_comp(export_view),
             hide_index=True,
             use_container_width=True,
-            key=f"fr_spec_editor_{g_target}",
-            column_config={
-                "Glove Type": st.column_config.TextColumn("Glove Type", disabled=True),
-                "Tank": st.column_config.TextColumn("Tank", disabled=True),
-                "Spec Flowrate (L/min)": st.column_config.NumberColumn(
-                    "Spec Flowrate (L/min)", min_value=0.0, step=0.5, format="%.2f"
-                ),
-            },
         )
-        if st.button("💾 Save Glove Spec", type="primary", key="fr_save_spec_btn"):
-            updated_specs = {
-                g: dict(specs.get(g, {t: 0.0 for t in FLOWRATE_TANKS})) for g in GLOVE_TYPES
-            }
-            updated_specs[g_target] = {
-                str(r["Tank"]): float(pd.to_numeric(r["Spec Flowrate (L/min)"], errors="coerce") or 0.0)
-                for _, r in edited_spec.iterrows()
-            }
-            try:
-                save_flowrate_record(
-                    entry_type="SPEC",
-                    reading_date=today_local().isoformat(),
-                    reading_time=now_local().strftime("%H:%M"),
-                    line_name="All Lines",
-                    glove_type=g_target,
-                    checked_by=current_user,
-                    payload={"specs": updated_specs},
-                )
-            except Exception as exc:
-                st.error(f"Could not save spec: {exc}")
-            else:
-                set_flash("success", f"Spec updated for {g_target}.")
-                st.rerun()
 
-        st.markdown("#### All Glove Types Spec Reference")
-        ref_rows = []
-        for t in FLOWRATE_TANKS:
-            d_row: dict[str, Any] = {"Tank": t}
-            for g in GLOVE_TYPES:
-                d_row[f"{g} Spec"] = round(float(specs.get(g, {}).get(t, 0.0)), 2)
-            ref_rows.append(d_row)
-        show_df(pd.DataFrame(ref_rows))
-        return
-
-    # --- 3. Summary Dashboard & Charts ---
-    readings_df = fr_df[fr_df["entry_type"] == "READING"].copy() if not fr_df.empty else pd.DataFrame()
-    if readings_df.empty:
-        st.info("No flowrate entries submitted yet.")
-        return
-
-    f1, f2, f3 = st.columns(3)
-    f_line = f1.selectbox("Line", ["All"] + FLOWRATE_LINES, key="fr_sum_line")
-    f_glove = f2.selectbox("Glove Type", ["All"] + GLOVE_TYPES, key="fr_sum_glove")
-    f_who = f3.selectbox("Checked By", ["All"] + sorted_unique(readings_df["checked_by"]), key="fr_sum_who")
-
-    sub_r = readings_df.copy()
-    if f_line != "All":
-        sub_r = sub_r[sub_r["line_name"] == f_line]
-    if f_glove != "All":
-        sub_r = sub_r[sub_r["glove_type"] == f_glove]
-    if f_who != "All":
-        sub_r = sub_r[sub_r["checked_by"] == f_who]
-
-    if sub_r.empty:
-        st.warning("No matching flowrate records.")
-        return
-
-    expanded_rows = []
-    for _, rec in sub_r.iterrows():
-        g_name = str(rec.get("glove_type") or "")
-        l_name = str(rec.get("line_name") or "")
-        for item in rec["parsed"].get("rows", []):
-            t_name = str(item.get("Tank", ""))
-            sp_v = float(item.get("Spec", specs.get(g_name, {}).get(t_name, 0.0)) or 0.0)
-            ac_v = float(item.get("Actual", 0.0) or 0.0)
-            diff, pct, is_ok, st_lbl = _eval_flowrate_row(sp_v, ac_v)
-            expanded_rows.append(
-                {
-                    "Date": rec["reading_date"],
-                    "Time": rec["reading_time"],
-                    "dt_sort": rec["dt_sort"],
-                    "Line": l_name,
-                    "Glove Type": g_name,
-                    "Tank": t_name,
-                    "Spec (L/min)": round(sp_v, 2),
-                    "Actual (L/min)": round(ac_v, 2),
-                    "Difference": diff,
-                    "% Difference": pct,
-                    "Status": st_lbl,
-                    "_ok": is_ok,
-                    "Checked By": rec["checked_by"],
-                }
+        st.markdown("#### Flowrate Charts")
+        c_left, c_right = st.columns(2)
+        with c_left:
+            tank_avg = (
+                exp_df.groupby(["Glove Type", "Tank"], as_index=False)[["Spec (L/min)", "Actual (L/min)"]]
+                .mean()
+                .melt(id_vars=["Glove Type", "Tank"], var_name="Series", value_name="Flowrate (L/min)")
+            )
+            st.plotly_chart(
+                px.bar(
+                    tank_avg,
+                    x="Tank",
+                    y="Flowrate (L/min)",
+                    color="Series",
+                    barmode="group",
+                    title="Spec vs Actual by Tank",
+                ),
+                use_container_width=True,
+            )
+        with c_right:
+            pct_avg = exp_df.groupby(["Line", "Glove Type"], as_index=False)["% Difference"].mean()
+            st.plotly_chart(
+                px.bar(
+                    pct_avg,
+                    x="Line",
+                    y="% Difference",
+                    color="Glove Type",
+                    barmode="group",
+                    title="% Difference by Line & Glove",
+                ),
+                use_container_width=True,
             )
 
-    exp_df = pd.DataFrame(expanded_rows)
-    if exp_df.empty:
-        st.info("No tank rows found.")
+        trend_df = exp_df.dropna(subset=["dt_sort"]).sort_values("dt_sort")
+        if not trend_df.empty:
+            st.plotly_chart(
+                px.line(
+                    trend_df,
+                    x="dt_sort",
+                    y="Actual (L/min)",
+                    color="Line",
+                    line_shape="spline",
+                    markers=True,
+                    title="Actual Flowrate Trend Over Time",
+                ),
+                use_container_width=True,
+            )
         return
 
-    ok_n = int(exp_df["_ok"].sum())
-    act_n = int(len(exp_df) - ok_n)
-    avg_pct = float(exp_df["% Difference"].mean())
+    # --- 3. Previously Submitted ---
+    if sub == "🕒 Previously Submitted":
+        readings_df = fr_df[fr_df["entry_type"] == "READING"].copy() if not fr_df.empty else pd.DataFrame()
+        if readings_df.empty:
+            st.info("No previously submitted flowrate records found.")
+            return
 
-    k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Submissions", len(sub_r))
-    k2.metric("OK (-2 to +2)", f"🟢 {ok_n}")
-    k3.metric("Action Required", f"🔴 {act_n}")
-    k4.metric("Avg % Difference", f"{avg_pct:+.1f}%")
+        c1, c2, c3 = st.columns(3)
+        p_line = c1.selectbox("Filter Line", ["All"] + FLOWRATE_LINES, key="fr_prev_line")
+        p_glove = c2.selectbox("Filter Glove Type", ["All"] + GLOVE_TYPES, key="fr_prev_glove")
+        p_who = c3.selectbox("Filter Checked By", ["All"] + sorted_unique(readings_df["checked_by"]), key="fr_prev_who")
 
-    st.markdown("#### Summary Table (Glove Spec, Actual, Difference & % Difference)")
-    show_cols = [
-        "Date",
-        "Time",
-        "Line",
-        "Glove Type",
-        "Tank",
-        "Spec (L/min)",
-        "Actual (L/min)",
-        "Difference",
-        "% Difference",
-        "Status",
-        "Checked By",
-    ]
-    st.dataframe(
-        _style_flowrate_comp(exp_df[show_cols].reset_index(drop=True)),
+        sub_p = readings_df.copy()
+        if p_line != "All":
+            sub_p = sub_p[sub_p["line_name"] == p_line]
+        if p_glove != "All":
+            sub_p = sub_p[sub_p["glove_type"] == p_glove]
+        if p_who != "All":
+            sub_p = sub_p[sub_p["checked_by"] == p_who]
+
+        if sub_p.empty:
+            st.warning("No submitted records match the selected filters.")
+            return
+
+        exp_p = _expand_readings_df(sub_p, specs)
+        log_summary = (
+            exp_p.groupby(["Submission ID", "Date", "Time", "Line", "Glove Type", "Checked By", "Recorded At"], as_index=False)
+            .agg(
+                Tanks_Logged=("Tank", "count"),
+                OK_Count=("_ok", "sum"),
+                Avg_Diff=("Difference", "mean"),
+                Avg_Pct_Diff=("% Difference", "mean"),
+            )
+            .sort_values(["Date", "Time", "Recorded At"], ascending=[False, False, False])
+            .reset_index(drop=True)
+        )
+        log_summary["Avg_Diff"] = log_summary["Avg_Diff"].round(2)
+        log_summary["Avg_Pct_Diff"] = log_summary["Avg_Pct_Diff"].round(1)
+
+        st.download_button(
+            "⬇️ Export Submitted Logs (CSV)",
+            data=exp_p.drop(columns=["dt_sort", "_ok"]).to_csv(index=False).encode("utf-8"),
+            file_name=f"submitted_flowrate_logs_{today_local():%Y%m%d}.csv",
+            mime="text/csv",
+            key="fr_export_prev_btn",
+        )
+
+        st.markdown("#### Submission History")
+        show_df(log_summary)
+
+        st.markdown("#### Inspect Detailed Tank Readings for a Submission")
+        sub_ids = log_summary["Submission ID"].tolist()
+        selected_sid = st.selectbox(
+            "Select Submission",
+            sub_ids,
+            format_func=lambda sid: (
+                f"{log_summary.loc[log_summary['Submission ID'] == sid, 'Date'].iloc[0]} "
+                f"{log_summary.loc[log_summary['Submission ID'] == sid, 'Time'].iloc[0]} · "
+                f"{log_summary.loc[log_summary['Submission ID'] == sid, 'Line'].iloc[0]} · "
+                f"{log_summary.loc[log_summary['Submission ID'] == sid, 'Glove Type'].iloc[0]} "
+                f"({log_summary.loc[log_summary['Submission ID'] == sid, 'Checked By'].iloc[0]})"
+            ),
+            key="fr_prev_select_sid",
+        )
+        detail_df = exp_p[exp_p["Submission ID"] == selected_sid][
+            ["Tank", "Spec (L/min)", "Actual (L/min)", "Difference", "% Difference", "Status"]
+        ].reset_index(drop=True)
+        st.dataframe(_style_flowrate_comp(detail_df), hide_index=True, use_container_width=True)
+        return
+
+    # --- 4. Glove Spec Setup ---
+    g_target = st.selectbox("Glove Type", GLOVE_TYPES, key="fr_spec_glove_target")
+    spec_tbl = pd.DataFrame(
+        [
+            {
+                "Glove Type": g_target,
+                "Tank": t,
+                "Spec Flowrate (L/min)": float(specs.get(g_target, {}).get(t, 0.0)),
+            }
+            for t in FLOWRATE_TANKS
+        ]
+    )
+    edited_spec = st.data_editor(
+        spec_tbl,
         hide_index=True,
         use_container_width=True,
-    )
-
-    st.markdown("#### Flowrate Analysis Charts")
-    c_left, c_right = st.columns(2)
-    with c_left:
-        tank_avg = (
-            exp_df.groupby(["Glove Type", "Tank"], as_index=False)[["Spec (L/min)", "Actual (L/min)"]]
-            .mean()
-            .melt(id_vars=["Glove Type", "Tank"], var_name="Series", value_name="Flowrate (L/min)")
-        )
-        st.plotly_chart(
-            px.bar(tank_avg, x="Tank", y="Flowrate (L/min)", color="Series", barmode="group", title="Spec vs Actual by Tank"),
-            use_container_width=True,
-        )
-    with c_right:
-        pct_avg = exp_df.groupby(["Line", "Glove Type"], as_index=False)["% Difference"].mean()
-        st.plotly_chart(
-            px.bar(pct_avg, x="Line", y="% Difference", color="Glove Type", barmode="group", title="% Difference by Line & Glove"),
-            use_container_width=True,
-        )
-
-    trend_df = exp_df.dropna(subset=["dt_sort"]).sort_values("dt_sort")
-    if not trend_df.empty:
-        st.plotly_chart(
-            px.line(
-                trend_df,
-                x="dt_sort",
-                y="Actual (L/min)",
-                color="Line",
-                line_shape="spline",
-                markers=True,
-                title="Actual Flowrate Trend",
+        key=f"fr_spec_editor_{g_target}",
+        column_config={
+            "Glove Type": st.column_config.TextColumn("Glove Type", disabled=True),
+            "Tank": st.column_config.TextColumn("Tank", disabled=True),
+            "Spec Flowrate (L/min)": st.column_config.NumberColumn(
+                "Spec Flowrate (L/min)", min_value=0.0, step=0.5, format="%.2f"
             ),
-            use_container_width=True,
-        )
+        },
+    )
+    if st.button("💾 Save Glove Spec", type="primary", key="fr_save_spec_btn"):
+        updated_specs = {
+            g: dict(specs.get(g, {t: 0.0 for t in FLOWRATE_TANKS})) for g in GLOVE_TYPES
+        }
+        updated_specs[g_target] = {
+            str(r["Tank"]): float(pd.to_numeric(r["Spec Flowrate (L/min)"], errors="coerce") or 0.0)
+            for _, r in edited_spec.iterrows()
+        }
+        try:
+            save_flowrate_record(
+                entry_type="SPEC",
+                reading_date=today_local().isoformat(),
+                reading_time=now_local().strftime("%H:%M"),
+                line_name="All Lines",
+                glove_type=g_target,
+                checked_by=current_user,
+                payload={"specs": updated_specs},
+            )
+        except Exception as exc:
+            st.error(f"Could not save spec: {exc}")
+        else:
+            load_flowrate_logs.clear()
+            set_flash("success", f"Spec updated for {g_target}.")
+            st.rerun()
 
+    st.markdown("#### All Glove Types Spec Reference")
+    ref_rows = []
+    for t in FLOWRATE_TANKS:
+        d_row: dict[str, Any] = {"Tank": t}
+        for g in GLOVE_TYPES:
+            d_row[f"{g} Spec"] = round(float(specs.get(g, {}).get(t, 0.0)), 2)
+        ref_rows.append(d_row)
+    show_df(pd.DataFrame(ref_rows))
 
 # ---------------------------------------------------------------------------
 # Tab 1: Main Dashboard & Search
@@ -2849,22 +2998,30 @@ def main():
         render_login_portal(users, fallback_pw)
         return
 
-    st.title("🛠️ Plant Maintenance Tracker | V3 Cloud")
     current_user = st.session_state.get("current_user", "admin")
-    user_role = st.session_state.get("user_role", "admin")
+    user_role = _resolve_role(st.session_state.get("user_role", "admin"))
+
+    st.title("🛠️ Plant Maintenance Tracker | V3 Cloud")
 
     with st.sidebar:
-        st.header("Google Sheets database")
+        st.header("Portal Session")
         if users or fallback_pw:
-            st.caption(f"Signed in: {current_user} ({user_role})")
+            st.caption(f"Signed in: {current_user} ({user_role.upper()})")
         if st.button("Refresh Data"):
             raw_data.clear()
             load_flowrate_logs.clear()
             st.rerun()
-        st.caption("Cache: 30 seconds on rerun · Sri Lanka time")
+        st.caption("Cache: 20–30 seconds · Sri Lanka time")
         if (users or fallback_pw) and st.button("Sign out"):
             st.session_state.clear()
             st.rerun()
+
+    init_add_form()
+    render_flash()
+
+    if user_role == "flowrate":
+        render_utility_section(current_user)
+        return
 
     try:
         df = load_data()
@@ -2872,11 +3029,8 @@ def main():
         st.error(f"Google Sheets connection/read failed: {type(e).__name__}. Check secrets, worksheet and sharing.")
         return
 
-    init_add_form()
-    render_flash()
-    st.sidebar.caption(f"{len(df)} active records")
+    st.sidebar.caption(f"{len(df)} active maintenance records")
 
-    # Utility & PM main section buttons alongside Maintenance tabs
     main_section = st.radio(
         "Section",
         ["🛠️ Maintenance", "🛡️ PM", "⚡ Utility"],
@@ -2914,17 +3068,13 @@ def main():
     with tabs[4]:
         early_repairs(df, "allearly")
     with tabs[5]:
-        if user_role == "admin":
-            a, b, c = st.tabs(["Add record", "Edit / Delete", "Excel / CSV import"])
-            with a:
-                render_add_tab()
-            with b:
-                render_edit_tab(df)
-            with c:
-                render_import_tab()
-        else:
-            st.info("You can add new records here. Edit / Delete and Excel Import are for Admin users.")
+        a, b, c = st.tabs(["Add record", "Edit / Delete", "Excel / CSV import"])
+        with a:
             render_add_tab()
+        with b:
+            render_edit_tab(df)
+        with c:
+            render_import_tab()
 
 
 if __name__ == "__main__":
