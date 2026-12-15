@@ -699,7 +699,6 @@ def is_na(value: Any) -> bool:
     except (TypeError, ValueError):
         return False
 
-
 def fmt_num(value: Any, digits: int = 1, suffix: str = "") -> str:
     return "N/A" if is_na(value) else f"{value:,.{digits}f}{suffix}"
 
@@ -1313,7 +1312,6 @@ def preview_calc(
 def sorted_unique(series: pd.Series) -> list[str]:
     return sorted(series.dropna().astype(str).unique().tolist(), key=str.lower)
 
-
 # ---------------------------------------------------------------------------
 # Login Portal Styling & Image Helper
 # ---------------------------------------------------------------------------
@@ -1474,7 +1472,7 @@ def render_login_portal(users: Any, fallback_pw: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Utility & Flowrate Section (Line 1-4 Entry, Glove Spec, -2..+2, Summary & Charts)
+# Utility & Flowrate Section (Single Table for Lines 1-4, Glove Spec per Line, -2..+2, Summary & Charts)
 # ---------------------------------------------------------------------------
 def _get_saved_glove_specs(fr_df: pd.DataFrame) -> dict[str, dict[str, float]]:
     specs: dict[str, dict[str, float]] = {
@@ -1540,7 +1538,7 @@ def render_utility_section(current_user: str) -> None:
     sub = st.radio(
         "Flowrate Section",
         [
-            "➕ Enter Flowrate (Line 1–4)",
+            "➕ Enter Flowrate (All Lines Table)",
             "🎯 Glove Spec Setup (Update Once)",
             "📊 Summary Dashboard & Charts",
         ],
@@ -1548,55 +1546,76 @@ def render_utility_section(current_user: str) -> None:
         key="util_sub_nav",
     )
 
-    # --- 1. Flowrate ganna kena actual flowrate submit karana thana ---
-    if sub == "➕ Enter Flowrate (Line 1–4)":
-        c1, c2, c3, c4 = st.columns(4)
-        line_sel = c1.selectbox("Line", FLOWRATE_LINES, key="fr_line_choice")
-        glove_sel = c2.selectbox("Glove Type", GLOVE_TYPES, key="fr_glove_choice")
-        r_date = c3.date_input("Date", value=today_local(), min_value=MIN_DATE, max_value=MAX_DATE, key="fr_d")
-        r_time = c4.time_input("Time", value=now_local().time(), key="fr_t")
-        checked_by = st.text_input("Checked By", value=current_user, key="fr_by")
+    # --- 1. Common Date, Time, Checked By + Single Table with Tank on Left & Line 1-4 + Glove Type per Line ---
+    if sub == "➕ Enter Flowrate (All Lines Table)":
+        c1, c2, c3 = st.columns(3)
+        r_date = c1.date_input("Date", value=today_local(), min_value=MIN_DATE, max_value=MAX_DATE, key="fr_d")
+        r_time = c2.time_input("Time", value=now_local().time(), key="fr_t")
+        checked_by = c3.text_input("Checked By", value=current_user, key="fr_by")
 
         reset_idx = st.session_state.get("fr_reset_idx", 0)
+        st.markdown("#### Flowrate Entry Table (Tank on Left · Lines 1–4 Side-by-Side)")
         entry_df = pd.DataFrame(
-            [{"Tank": t, "Actual Flowrate (L/min)": 0.0} for t in FLOWRATE_TANKS]
+            [
+                {
+                    "Tank": t,
+                    "Line 1": 0.0,
+                    "Line 2": 0.0,
+                    "Line 3": 0.0,
+                    "Line 4": 0.0,
+                }
+                for t in FLOWRATE_TANKS
+            ]
         )
-        edited_actual = st.data_editor(
+        edited_matrix = st.data_editor(
             entry_df,
             hide_index=True,
             use_container_width=True,
-            key=f"fr_entry_editor_{line_sel}_{glove_sel}_{reset_idx}",
+            key=f"fr_matrix_editor_{reset_idx}",
             column_config={
                 "Tank": st.column_config.TextColumn("Tank", disabled=True),
-                "Actual Flowrate (L/min)": st.column_config.NumberColumn(
-                    "Actual Flowrate (L/min)", min_value=0.0, step=0.5, format="%.2f"
-                ),
+                "Line 1": st.column_config.NumberColumn("Line 1", min_value=0.0, step=0.5, format="%.2f"),
+                "Line 2": st.column_config.NumberColumn("Line 2", min_value=0.0, step=0.5, format="%.2f"),
+                "Line 3": st.column_config.NumberColumn("Line 3", min_value=0.0, step=0.5, format="%.2f"),
+                "Line 4": st.column_config.NumberColumn("Line 4", min_value=0.0, step=0.5, format="%.2f"),
             },
         )
 
-        # Wenama waguwa: Glove type anuwa Spec, Actual, Difference (-2 to +2) & % Difference
-        comp_list = []
-        for _, r in edited_actual.iterrows():
-            t_name = str(r["Tank"])
-            act_val = float(pd.to_numeric(r["Actual Flowrate (L/min)"], errors="coerce") or 0.0)
-            spec_val = float(specs.get(glove_sel, {}).get(t_name, 0.0))
-            diff, pct, is_ok, st_lbl = _eval_flowrate_row(spec_val, act_val)
-            comp_list.append(
-                {
-                    "Glove Type": glove_sel,
-                    "Line": line_sel,
-                    "Tank": t_name,
-                    "Spec (L/min)": round(spec_val, 2),
-                    "Actual (L/min)": round(act_val, 2),
-                    "Difference": diff,
-                    "% Difference": pct,
-                    "Status": st_lbl,
-                    "_ok": is_ok,
-                }
+        st.markdown("#### Glove Type Running on Each Line")
+        g_cols = st.columns(4)
+        line_gloves: dict[str, str] = {}
+        for idx_l, l_name in enumerate(FLOWRATE_LINES):
+            line_gloves[l_name] = g_cols[idx_l].selectbox(
+                f"{l_name} Glove Type",
+                GLOVE_TYPES,
+                key=f"fr_glove_{l_name}_{reset_idx}",
             )
 
+        # Comparison table for all lines & tanks using each line's selected glove spec
+        comp_list = []
+        for _, r in edited_matrix.iterrows():
+            t_name = str(r["Tank"])
+            for l_name in FLOWRATE_LINES:
+                g_name = line_gloves[l_name]
+                act_val = float(pd.to_numeric(r[l_name], errors="coerce") or 0.0)
+                spec_val = float(specs.get(g_name, {}).get(t_name, 0.0))
+                diff, pct, is_ok, st_lbl = _eval_flowrate_row(spec_val, act_val)
+                comp_list.append(
+                    {
+                        "Line": l_name,
+                        "Glove Type": g_name,
+                        "Tank": t_name,
+                        "Spec (L/min)": round(spec_val, 2),
+                        "Actual (L/min)": round(act_val, 2),
+                        "Difference": diff,
+                        "% Difference": pct,
+                        "Status": st_lbl,
+                        "_ok": is_ok,
+                    }
+                )
+
         comp_df = pd.DataFrame(comp_list)
-        st.markdown("#### Glove Spec vs Actual Flowrate Table (-2 to +2 Green | Outside Red)")
+        st.markdown("#### Spec vs Actual Comparison (-2 to +2 Green | Outside Red)")
         st.dataframe(
             _style_flowrate_comp(comp_df.drop(columns=["_ok"])),
             hide_index=True,
@@ -1608,34 +1627,39 @@ def render_utility_section(current_user: str) -> None:
                 st.error("Checked By is required.")
             else:
                 try:
-                    save_flowrate_record(
-                        entry_type="READING",
-                        reading_date=r_date.isoformat(),
-                        reading_time=r_time.strftime("%H:%M"),
-                        line_name=line_sel,
-                        glove_type=glove_sel,
-                        checked_by=checked_by.strip(),
-                        payload={
-                            "line": line_sel,
-                            "glove_type": glove_sel,
-                            "rows": [
-                                {
-                                    "Tank": item["Tank"],
-                                    "Spec": item["Spec (L/min)"],
-                                    "Actual": item["Actual (L/min)"],
-                                    "Difference": item["Difference"],
-                                    "PctDiff": item["% Difference"],
-                                    "Status": item["Status"],
-                                }
-                                for item in comp_list
-                            ],
-                        },
-                    )
+                    for l_name in FLOWRATE_LINES:
+                        g_name = line_gloves[l_name]
+                        l_rows = [
+                            {
+                                "Tank": item["Tank"],
+                                "Spec": item["Spec (L/min)"],
+                                "Actual": item["Actual (L/min)"],
+                                "Difference": item["Difference"],
+                                "PctDiff": item["% Difference"],
+                                "Status": item["Status"],
+                            }
+                            for item in comp_list
+                            if item["Line"] == l_name
+                        ]
+                        save_flowrate_record(
+                            entry_type="READING",
+                            reading_date=r_date.isoformat(),
+                            reading_time=r_time.strftime("%H:%M"),
+                            line_name=l_name,
+                            glove_type=g_name,
+                            checked_by=checked_by.strip(),
+                            payload={
+                                "line": l_name,
+                                "glove_type": g_name,
+                                "line_gloves": line_gloves,
+                                "rows": l_rows,
+                            },
+                        )
                 except Exception as exc:
                     st.error(f"Could not save flowrate: {exc}")
                 else:
                     st.session_state["fr_reset_idx"] = reset_idx + 1
-                    set_flash("success", f"Flowrate submitted for {line_sel} ({glove_sel}).")
+                    set_flash("success", "Flowrate submitted for Lines 1–4.")
                     st.rerun()
         return
 
